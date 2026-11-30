@@ -116,8 +116,9 @@ impl CutPart {
 }
 
 /// The supplied sheet. Width and height are the face you cut on.
-/// Thickness is recorded so the order note is complete, but it does not
-/// change the 2D layout.
+/// Thickness is used for carcass clearances when importing cabinets from the
+/// room, and recorded for the order note; it does not change the 2D packing
+/// layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StockBoard {
     pub width_mm: f32,

@@ -165,8 +165,9 @@ fn draw_sidebar(ui: &mut egui::Ui, job: &mut CutJob, furniture: &Query<&Furnitur
                     }
                 });
                 if ui.button("Add parts from the room").clicked() {
+                    let panel_mm = job.board.thickness_mm;
                     for piece in furniture.iter() {
-                        job.parts.extend(parts_from_furniture(piece));
+                        job.parts.extend(parts_from_furniture(piece, panel_mm));
                     }
                     job.mark_stale();
                 }
