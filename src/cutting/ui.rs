@@ -312,20 +312,13 @@ fn draw_canvas(ui: &mut egui::Ui, job: &mut CutJob) {
         return;
     }
 
-    let too_big: Vec<usize> = job
-        .estimate
-        .as_ref()
-        .map(|estimate| estimate.too_big.clone())
-        .unwrap_or_default();
-    if !too_big.is_empty() {
-        ui.label("These do not fit on the sheet, even turned:");
-        for index in &too_big {
-            if let Some(part) = job.parts.get(*index) {
+    if let Some(estimate) = &job.estimate {
+        if !estimate.too_big.is_empty() {
+            ui.label("These do not fit on the sheet, even turned:");
+            for part in &estimate.too_big {
                 ui.label(format!(
                     "{}   {:.0} × {:.0} mm",
-                    part.titled(),
-                    part.width_mm,
-                    part.height_mm
+                    part.label, part.width_mm, part.height_mm
                 ));
             }
         }
@@ -394,16 +387,18 @@ fn paint_canvas_message(ui: &mut egui::Ui, available: egui::Vec2, message: &str)
 /// Draw one packed sheet, scaled to fit, with every part in color and its
 /// size written on it. The sheet's Y axis points up, as on a drawing.
 fn draw_sheet(ui: &mut egui::Ui, job: &CutJob, page: usize, height: f32) {
-    let Some(placed) = job
-        .estimate
-        .as_ref()
-        .and_then(|estimate| estimate.sheets.get(page))
+    let Some(estimate) = job.estimate.as_ref() else {
+        return;
+    };
+    let Some(placed) = estimate
+        .sheets
+        .get(page)
         .map(|sheet| sheet.parts.as_slice())
     else {
         return;
     };
-    let board_w = job.board.width_mm.max(1.0);
-    let board_h = job.board.height_mm.max(1.0);
+    let board_w = estimate.board_width_mm.max(1.0);
+    let board_h = estimate.board_height_mm.max(1.0);
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(80.0), height),
         egui::Sense::hover(),
@@ -464,16 +459,14 @@ fn draw_sheet(ui: &mut egui::Ui, job: &CutJob, page: usize, height: f32) {
             egui::StrokeKind::Inside,
         );
         if size.x > 28.0 && size.y > 16.0 {
-            let caption = job
-                .parts
-                .get(piece.part_index)
-                .map(|part| part.titled())
-                .unwrap_or_default();
             let font_size = (size.y * 0.28).clamp(10.0, 16.0);
             painter.text(
                 piece_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("{caption}\n{:.0}×{:.0}", piece.width_mm, piece.height_mm),
+                format!(
+                    "{}\n{:.0}×{:.0}",
+                    piece.label, piece.width_mm, piece.height_mm
+                ),
                 egui::FontId::proportional(font_size),
                 text_on(fill),
             );

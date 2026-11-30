@@ -320,4 +320,94 @@ mod tests {
         job.clear_group(CutListGroup::Parts);
         assert!(job.parts.is_empty());
     }
+
+    #[test]
+    fn estimate_snapshots_stay_intact_after_removing_clearing_or_resizing() {
+        use super::super::pack;
+
+        let mut job = CutJob::default();
+        job.board.width_mm = 1000.0;
+        job.board.height_mm = 500.0;
+        job.board.kerf_mm = 0.0;
+        job.board.trim_mm = 0.0;
+        job.parts = vec![
+            CutPart {
+                name: "Left door".to_owned(),
+                role: PartRole::Door,
+                width_mm: 300.0,
+                height_mm: 200.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: String::new(),
+                role: PartRole::Shelf,
+                width_mm: 250.0,
+                height_mm: 150.0,
+                quantity: 2,
+            },
+            CutPart {
+                name: "Full back".to_owned(),
+                role: PartRole::Back,
+                width_mm: 200.0,
+                height_mm: 200.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: "Giant gable".to_owned(),
+                role: PartRole::Side,
+                width_mm: 1600.0,
+                height_mm: 900.0,
+                quantity: 3,
+            },
+        ];
+
+        job.estimate = Some(pack::estimate(&job.board, &job.parts));
+        let original = job.estimate.clone().unwrap();
+        assert!(!original.stale);
+        assert_eq!(original.board_width_mm, 1000.0);
+        assert_eq!(original.board_height_mm, 500.0);
+        assert_eq!(original.too_big.len(), 1);
+        assert_eq!(original.too_big[0].part_index, 3);
+        assert_eq!(original.too_big[0].label, "Giant gable");
+
+        // Removing an earlier row shifts remaining indices in `job.parts`,
+        // but the snapshotted estimate keeps its labels, indices, and oversized entries.
+        job.parts.remove(0);
+        job.mark_stale();
+        let after_remove = job.estimate.as_ref().unwrap();
+        assert!(after_remove.stale);
+        assert_eq!(after_remove.sheets, original.sheets);
+        assert_eq!(after_remove.too_big, original.too_big);
+
+        // Resizing the supplied board marks stale without mutating the diagram snapshot.
+        job.board.width_mm = 400.0;
+        job.board.height_mm = 300.0;
+        job.mark_stale();
+        let after_resize = job.estimate.as_ref().unwrap();
+        assert!(after_resize.stale);
+        assert_eq!(after_resize.board_width_mm, 1000.0);
+        assert_eq!(after_resize.board_height_mm, 500.0);
+
+        // Clearing one tab marks stale (verify starting from fresh stale=false)
+        // and preserves the snapshots.
+        job.estimate.as_mut().unwrap().stale = false;
+        job.clear_group(CutListGroup::Backs);
+        let after_clear_group = job.estimate.as_ref().unwrap();
+        assert!(after_clear_group.stale);
+        assert_eq!(after_clear_group.sheets, original.sheets);
+        assert_eq!(after_clear_group.too_big, original.too_big);
+
+        // Clearing the entire list leaves every placed label, part_index, and
+        // oversized snapshot intact until Estimate is run again.
+        job.estimate.as_mut().unwrap().stale = false;
+        job.parts.clear();
+        job.mark_stale();
+        let after_clear_all = job.estimate.as_ref().unwrap();
+        assert!(job.parts.is_empty());
+        assert!(after_clear_all.stale);
+        assert_eq!(after_clear_all.sheets, original.sheets);
+        assert_eq!(after_clear_all.too_big, original.too_big);
+        assert_eq!(after_clear_all.board_width_mm, 1000.0);
+        assert_eq!(after_clear_all.board_height_mm, 500.0);
+    }
 }

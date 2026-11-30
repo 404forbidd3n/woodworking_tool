@@ -15,11 +15,21 @@ use super::job::{CutPart, StockBoard};
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacedPart {
     pub part_index: usize,
+    pub label: String,
     pub x_mm: f32,
     pub y_mm: f32,
     pub width_mm: f32,
     pub height_mm: f32,
     pub rotated: bool,
+}
+
+/// One part that could not fit on the sheet even alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OversizedPart {
+    pub part_index: usize,
+    pub label: String,
+    pub width_mm: f32,
+    pub height_mm: f32,
 }
 
 /// Everything placed on one sheet.
@@ -33,7 +43,10 @@ pub struct PackedSheet {
 pub struct Estimate {
     pub sheets: Vec<PackedSheet>,
     /// Parts that cannot fit on the sheet even alone.
-    pub too_big: Vec<usize>,
+    pub too_big: Vec<OversizedPart>,
+    /// Supplied sheet dimensions used to produce this layout.
+    pub board_width_mm: f32,
+    pub board_height_mm: f32,
     pub used_area_mm2: f32,
     pub sheet_area_mm2: f32,
     /// True after the list changes, until Estimate is pressed again.
@@ -70,12 +83,24 @@ struct OpenSheet {
     parts: Vec<PlacedPart>,
 }
 
+/// Usable sheet dimensions and saw clearances while packing.
+struct SheetSpec {
+    usable_width: f32,
+    usable_height: f32,
+    kerf: f32,
+    trim: f32,
+}
+
 /// Pack every copy of every part. Sheets are added until the list is placed
 /// or a part is reported as too big to ever fit.
 pub fn estimate(board: &StockBoard, parts: &[CutPart]) -> Estimate {
-    let usable_width = (board.width_mm - board.trim_mm * 2.0).max(0.0);
-    let usable_height = (board.height_mm - board.trim_mm * 2.0).max(0.0);
-    let kerf = board.kerf_mm.max(0.0);
+    let spec = SheetSpec {
+        usable_width: (board.width_mm - board.trim_mm * 2.0).max(0.0),
+        usable_height: (board.height_mm - board.trim_mm * 2.0).max(0.0),
+        kerf: board.kerf_mm.max(0.0),
+        trim: board.trim_mm,
+    };
+    let labels: Vec<String> = parts.iter().map(CutPart::titled).collect();
     let mut copies: Vec<(usize, f32, f32)> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let count = part.quantity.clamp(1, 100);
@@ -94,43 +119,34 @@ pub fn estimate(board: &StockBoard, parts: &[CutPart]) -> Estimate {
     });
 
     let mut sheets = Vec::new();
-    let mut too_big = Vec::new();
+    let mut too_big: Vec<OversizedPart> = Vec::new();
     let mut used_area = 0.0;
     for (part_index, width, height) in copies {
+        let label = &labels[part_index];
         let orientations = orientations(width, height, board.allow_rotate);
         if !orientations
             .iter()
-            .any(|(w, h, _)| *w <= usable_width + 0.01 && *h <= usable_height + 0.01)
+            .any(|(w, h, _)| *w <= spec.usable_width + 0.01 && *h <= spec.usable_height + 0.01)
         {
-            if !too_big.contains(&part_index) {
-                too_big.push(part_index);
+            if !too_big.iter().any(|item| item.part_index == part_index) {
+                let part = &parts[part_index];
+                too_big.push(OversizedPart {
+                    part_index,
+                    label: label.clone(),
+                    width_mm: part.width_mm,
+                    height_mm: part.height_mm,
+                });
             }
             continue;
         }
         if !sheets.iter_mut().any(|sheet: &mut OpenSheet| {
-            place_on_sheet(
-                sheet,
-                part_index,
-                &orientations,
-                usable_width,
-                usable_height,
-                kerf,
-                board.trim_mm,
-            )
+            place_on_sheet(sheet, part_index, label, &orientations, &spec)
         }) {
             let mut sheet = OpenSheet {
                 shelves: Vec::new(),
                 parts: Vec::new(),
             };
-            let placed = place_on_sheet(
-                &mut sheet,
-                part_index,
-                &orientations,
-                usable_width,
-                usable_height,
-                kerf,
-                board.trim_mm,
-            );
+            let placed = place_on_sheet(&mut sheet, part_index, label, &orientations, &spec);
             if placed {
                 used_area += width * height;
                 sheets.push(sheet);
@@ -140,13 +156,17 @@ pub fn estimate(board: &StockBoard, parts: &[CutPart]) -> Estimate {
         }
     }
 
-    let sheet_area = board.width_mm.max(0.0) * board.height_mm.max(0.0) * sheets.len() as f32;
+    let board_width_mm = board.width_mm.max(0.0);
+    let board_height_mm = board.height_mm.max(0.0);
+    let sheet_area = board_width_mm * board_height_mm * sheets.len() as f32;
     Estimate {
         sheets: sheets
             .into_iter()
             .map(|sheet| PackedSheet { parts: sheet.parts })
             .collect(),
         too_big,
+        board_width_mm,
+        board_height_mm,
         used_area_mm2: used_area,
         sheet_area_mm2: sheet_area,
         stale: false,
@@ -176,26 +196,26 @@ fn orientations(width: f32, height: f32, allow_rotate: bool) -> Vec<(f32, f32, b
 fn place_on_sheet(
     sheet: &mut OpenSheet,
     part_index: usize,
+    label: &str,
     orientations: &[(f32, f32, bool)],
-    usable_width: f32,
-    usable_height: f32,
-    kerf: f32,
-    trim: f32,
+    spec: &SheetSpec,
 ) -> bool {
     for shelf in &mut sheet.shelves {
         for &(width, height, rotated) in orientations {
-            if height > shelf.height_mm + 0.01 || shelf.cursor_mm + width > usable_width + 0.01 {
+            if height > shelf.height_mm + 0.01 || shelf.cursor_mm + width > spec.usable_width + 0.01
+            {
                 continue;
             }
             sheet.parts.push(PlacedPart {
                 part_index,
-                x_mm: trim + shelf.cursor_mm,
-                y_mm: trim + shelf.y_mm,
+                label: label.to_owned(),
+                x_mm: spec.trim + shelf.cursor_mm,
+                y_mm: spec.trim + shelf.y_mm,
                 width_mm: width,
                 height_mm: height,
                 rotated,
             });
-            shelf.cursor_mm += width + kerf;
+            shelf.cursor_mm += width + spec.kerf;
             return true;
         }
     }
@@ -204,21 +224,22 @@ fn place_on_sheet(
     let used_height = sheet
         .shelves
         .last()
-        .map(|shelf| shelf.y_mm + shelf.height_mm + kerf)
+        .map(|shelf| shelf.y_mm + shelf.height_mm + spec.kerf)
         .unwrap_or(0.0);
     for &(width, height, rotated) in orientations {
-        if width > usable_width + 0.01 || used_height + height > usable_height + 0.01 {
+        if width > spec.usable_width + 0.01 || used_height + height > spec.usable_height + 0.01 {
             continue;
         }
         sheet.shelves.push(OpenShelf {
             y_mm: used_height,
             height_mm: height,
-            cursor_mm: width + kerf,
+            cursor_mm: width + spec.kerf,
         });
         sheet.parts.push(PlacedPart {
             part_index,
-            x_mm: trim,
-            y_mm: trim + used_height,
+            label: label.to_owned(),
+            x_mm: spec.trim,
+            y_mm: spec.trim + used_height,
             width_mm: width,
             height_mm: height,
             rotated,
@@ -283,7 +304,15 @@ mod tests {
     #[test]
     fn a_part_larger_than_the_sheet_is_reported() {
         let result = estimate(&board(), &[part(1200.0, 800.0, 1), part(100.0, 100.0, 1)]);
-        assert_eq!(result.too_big, vec![0]);
+        assert_eq!(
+            result.too_big,
+            vec![OversizedPart {
+                part_index: 0,
+                label: "Custom".to_owned(),
+                width_mm: 1200.0,
+                height_mm: 800.0,
+            }]
+        );
         assert_eq!(result.sheets[0].parts.len(), 1);
     }
 
@@ -292,10 +321,153 @@ mod tests {
         let mut fixed = board();
         fixed.allow_rotate = false;
         let locked = estimate(&fixed, &[part(200.0, 800.0, 1)]);
-        assert_eq!(locked.too_big, vec![0]);
+        assert_eq!(
+            locked.too_big,
+            vec![OversizedPart {
+                part_index: 0,
+                label: "Custom".to_owned(),
+                width_mm: 200.0,
+                height_mm: 800.0,
+            }]
+        );
 
         let turned = estimate(&board(), &[part(200.0, 800.0, 1)]);
         assert!(turned.too_big.is_empty());
         assert!(turned.sheets[0].parts[0].rotated);
+    }
+
+    #[test]
+    fn named_and_unnamed_parts_snapshot_labels_for_placed_and_oversized() {
+        use super::super::job::PartRole;
+
+        let parts = vec![
+            CutPart {
+                name: "Wardrobe door".to_owned(),
+                role: PartRole::Door,
+                width_mm: 400.0,
+                height_mm: 300.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: String::new(),
+                role: PartRole::Shelf,
+                width_mm: 300.0,
+                height_mm: 200.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: "   ".to_owned(),
+                role: PartRole::DrawerFront,
+                width_mm: 250.0,
+                height_mm: 150.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: "Tall back".to_owned(),
+                role: PartRole::Back,
+                width_mm: 1400.0,
+                height_mm: 900.0,
+                quantity: 1,
+            },
+            CutPart {
+                name: String::new(),
+                role: PartRole::Side,
+                width_mm: 1200.0,
+                height_mm: 700.0,
+                quantity: 1,
+            },
+        ];
+
+        let result = estimate(&board(), &parts);
+        assert_eq!(result.board_width_mm, 1000.0);
+        assert_eq!(result.board_height_mm, 500.0);
+
+        let mut placed: Vec<(usize, &str)> = result
+            .sheets
+            .iter()
+            .flat_map(|sheet| sheet.parts.iter())
+            .map(|placed| (placed.part_index, placed.label.as_str()))
+            .collect();
+        placed.sort_by_key(|(index, _)| *index);
+        assert_eq!(
+            placed,
+            vec![(0, "Wardrobe door"), (1, "Shelf"), (2, "Drawer front"),]
+        );
+
+        let mut too_big = result.too_big.clone();
+        too_big.sort_by_key(|item| item.part_index);
+        assert_eq!(
+            too_big,
+            vec![
+                OversizedPart {
+                    part_index: 3,
+                    label: "Tall back".to_owned(),
+                    width_mm: 1400.0,
+                    height_mm: 900.0,
+                },
+                OversizedPart {
+                    part_index: 4,
+                    label: "Side".to_owned(),
+                    width_mm: 1200.0,
+                    height_mm: 700.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn oversized_part_with_quantity_over_one_is_deduplicated() {
+        use super::super::job::PartRole;
+
+        let parts = vec![
+            CutPart {
+                name: "Oversized panel".to_owned(),
+                role: PartRole::Side,
+                width_mm: 1500.0,
+                height_mm: 600.0,
+                quantity: 4,
+            },
+            CutPart {
+                name: String::new(),
+                role: PartRole::Back,
+                width_mm: 1100.0,
+                height_mm: 800.0,
+                quantity: 3,
+            },
+            CutPart {
+                name: "Small shelf".to_owned(),
+                role: PartRole::Shelf,
+                width_mm: 200.0,
+                height_mm: 200.0,
+                quantity: 2,
+            },
+        ];
+
+        let result = estimate(&board(), &parts);
+        let mut too_big = result.too_big.clone();
+        too_big.sort_by_key(|item| item.part_index);
+        assert_eq!(
+            too_big,
+            vec![
+                OversizedPart {
+                    part_index: 0,
+                    label: "Oversized panel".to_owned(),
+                    width_mm: 1500.0,
+                    height_mm: 600.0,
+                },
+                OversizedPart {
+                    part_index: 1,
+                    label: "Back".to_owned(),
+                    width_mm: 1100.0,
+                    height_mm: 800.0,
+                },
+            ]
+        );
+        assert_eq!(result.sheets.len(), 1);
+        assert_eq!(result.sheets[0].parts.len(), 2);
+        assert!(result.sheets[0]
+            .parts
+            .iter()
+            .all(|placed| placed.part_index == 2 && placed.label == "Small shelf"));
     }
 }
