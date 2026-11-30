@@ -445,6 +445,222 @@ fn pipes_are_round_pieces_with_one_or_two_members() {
 }
 
 #[test]
+fn saved_pipes_preserve_thin_and_long_dimensions_on_load() {
+    let pipe_json = |horizontal: bool, count: u8, w: f32, h: f32, d: f32| {
+        format!(
+            r#"{{"kind": {{"type": "pipe", "horizontal": {horizontal}, "count": {count}, "color": "gray"}},
+                "width_mm": {w}, "height_mm": {h}, "depth_mm": {d},
+                "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "turns": 0}}"#
+        )
+    };
+    let cases = [
+        // Single vertical pipes: min diameter, standard diameter + long run
+        (false, 1, 8.0, 800.0, 8.0),
+        (false, 1, 20.0, 8500.0, 20.0),
+        // Double vertical pipes: standard pair and max editor diameter (200 + 80 = 280 mm span)
+        (false, 2, 100.0, 10000.0, 20.0),
+        (false, 2, 280.0, 10000.0, 200.0),
+        // Single horizontal pipes: thin 8 mm, 40 mm + max 10000 mm length
+        (true, 1, 1000.0, 8.0, 8.0),
+        (true, 1, 10000.0, 40.0, 40.0),
+        // Double horizontal pipes: 20 mm pair and max editor diameter pair (280 mm span)
+        (true, 2, 8500.0, 100.0, 20.0),
+        (true, 2, 10000.0, 280.0, 200.0),
+    ];
+    let pieces = cases
+        .iter()
+        .map(|&(horizontal, count, w, h, d)| pipe_json(horizontal, count, w, h, d))
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{"version": 3, "snap_enabled": true, "snap_mm": 50.0,
+            "room": {{"width_mm": 4200.0, "depth_mm": 3000.0, "wall_height_mm": 2400.0, "show_walls": true}},
+            "pieces": [{pieces}]}}"#
+    );
+
+    let file: ProjectFile = serde_json::from_str(&json).unwrap();
+    let sanitized = file.sanitized();
+    // Serialize and reload again to confirm a full JSON round-trip preserves exact sizes.
+    let reencoded = serde_json::to_string(&sanitized).unwrap();
+    let reloaded: ProjectFile = serde_json::from_str::<ProjectFile>(&reencoded)
+        .unwrap()
+        .sanitized();
+
+    for (index, &(horizontal, count, w, h, d)) in cases.iter().enumerate() {
+        let piece = &reloaded.pieces[index];
+        assert_eq!(
+            (piece.width_mm, piece.height_mm, piece.depth_mm),
+            (w, h, d),
+            "pipe case {index} (horizontal={horizontal}, count={count})"
+        );
+
+        let furniture = Furniture::new(piece.kind, piece.width_mm, piece.height_mm, piece.depth_mm);
+        let parts = solids(&furniture);
+        assert_eq!(parts.len(), usize::from(count));
+        let expected_diameter = mm_to_m(d);
+        assert!(
+            (parts[0].size.z - expected_diameter).abs() < 1.0e-5,
+            "pipe case {index} diameter was altered: {:?}",
+            parts[0].size
+        );
+    }
+}
+
+#[test]
+fn saved_pipes_and_cabinets_clamp_out_of_range_dimensions() {
+    let json = r#"{
+        "version": 3,
+        "snap_enabled": true,
+        "snap_mm": 50.0,
+        "room": {"width_mm": 4200.0, "depth_mm": 3000.0, "wall_height_mm": 2400.0, "show_walls": true},
+        "pieces": [
+            {
+                "kind": {"type": "pipe", "horizontal": false, "count": 1, "color": "gray"},
+                "width_mm": 2.0, "height_mm": 15000.0, "depth_mm": 2.0,
+                "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "pipe", "horizontal": true, "count": 2, "color": "blue"},
+                "width_mm": 12000.0, "height_mm": 100.0, "depth_mm": 3.0,
+                "x_mm": 0.0, "y_mm": 500.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "pipe", "horizontal": false, "count": 2, "color": "black"},
+                "width_mm": 7000.0, "height_mm": 4.0, "depth_mm": 4000.0,
+                "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "pipe", "horizontal": true, "count": 2, "color": "gray"},
+                "width_mm": 5.0, "height_mm": 5000.0, "depth_mm": 20.0,
+                "x_mm": 0.0, "y_mm": 500.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "drawers", "count": 3},
+                "width_mm": 20.0, "height_mm": 20.0, "depth_mm": 20.0,
+                "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "drawers", "count": 3},
+                "width_mm": 9000.0, "height_mm": 5000.0, "depth_mm": 4000.0,
+                "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "countertop"},
+                "width_mm": 20.0, "height_mm": 2.0, "depth_mm": 20.0,
+                "x_mm": 0.0, "y_mm": 720.0, "z_mm": 0.0, "turns": 0
+            },
+            {
+                "kind": {"type": "induction_hob"},
+                "width_mm": 590.0, "height_mm": 1.0, "depth_mm": 520.0,
+                "x_mm": 0.0, "y_mm": 758.0, "z_mm": 0.0, "turns": 0
+            }
+        ]
+    }"#;
+
+    let file: ProjectFile = serde_json::from_str::<ProjectFile>(json)
+        .unwrap()
+        .sanitized();
+
+    // Vertical single pipe: diameter < 8 -> 8, length > 10000 -> 10000.
+    assert_eq!(
+        (
+            file.pieces[0].width_mm,
+            file.pieces[0].height_mm,
+            file.pieces[0].depth_mm
+        ),
+        (PIPE_MIN_DIAMETER_MM, PIPE_MAX_LENGTH_MM, PIPE_MIN_DIAMETER_MM)
+    );
+    // Horizontal double pipe: length clamped to 10000, cross-section span preserved, depth -> 8.
+    assert_eq!(
+        (
+            file.pieces[1].width_mm,
+            file.pieces[1].height_mm,
+            file.pieces[1].depth_mm
+        ),
+        (PIPE_MAX_LENGTH_MM, 100.0, PIPE_MIN_DIAMETER_MM)
+    );
+    // Vertical double pipe: non-length axes clamp to 6000 / 3000, below-min length clamps to 8.
+    assert_eq!(
+        (
+            file.pieces[2].width_mm,
+            file.pieces[2].height_mm,
+            file.pieces[2].depth_mm
+        ),
+        (6000.0, PIPE_MIN_DIAMETER_MM, 3000.0)
+    );
+    // Horizontal double pipe: below-min length clamps to 8, cross-section max clamps to 4000.
+    assert_eq!(
+        (
+            file.pieces[3].width_mm,
+            file.pieces[3].height_mm,
+            file.pieces[3].depth_mm
+        ),
+        (PIPE_MIN_DIAMETER_MM, 4000.0, 20.0)
+    );
+    // Cabinet below-min clamps to 50 mm on all axes.
+    assert_eq!(
+        (
+            file.pieces[4].width_mm,
+            file.pieces[4].height_mm,
+            file.pieces[4].depth_mm
+        ),
+        (50.0, 50.0, 50.0)
+    );
+    // Cabinet above-max clamps to 6000 / 4000 / 3000 mm.
+    assert_eq!(
+        (
+            file.pieces[5].width_mm,
+            file.pieces[5].height_mm,
+            file.pieces[5].depth_mm
+        ),
+        (6000.0, 4000.0, 3000.0)
+    );
+    // Thin slabs keep 4 mm min height while width/depth still clamp at 50 mm.
+    assert_eq!(
+        (
+            file.pieces[6].width_mm,
+            file.pieces[6].height_mm,
+            file.pieces[6].depth_mm
+        ),
+        (50.0, 4.0, 50.0)
+    );
+    assert_eq!(file.pieces[7].height_mm, 4.0);
+}
+
+#[test]
+fn pipe_size_meters_respects_kind_minimums() {
+    let thin_pipe = Furniture::new(
+        Kind::Pipe {
+            horizontal: false,
+            count: 1,
+            color: PipeColor::Gray,
+        },
+        8.0,
+        800.0,
+        8.0,
+    );
+    assert_eq!(thin_pipe.size_meters(), Vec3::new(0.008, 0.8, 0.008));
+
+    let tiny_pipe = Furniture::new(
+        Kind::Pipe {
+            horizontal: true,
+            count: 1,
+            color: PipeColor::Blue,
+        },
+        2.0,
+        2.0,
+        2.0,
+    );
+    assert_eq!(tiny_pipe.size_meters(), Vec3::new(0.008, 0.008, 0.008));
+
+    let tiny_cabinet = Furniture::new(Kind::Drawers { count: 2 }, 20.0, 20.0, 20.0);
+    assert_eq!(tiny_cabinet.size_meters(), Vec3::new(0.05, 0.05, 0.05));
+
+    let thin_hob = Furniture::new(Kind::InductionHob, 20.0, 2.0, 20.0);
+    assert_eq!(thin_hob.size_meters(), Vec3::new(0.05, 0.004, 0.05));
+}
+
+#[test]
 fn corner_shelf_cabinet_has_two_doors_and_shelves() {
     let furniture = Furniture::new(
         Kind::Corner {

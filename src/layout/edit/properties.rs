@@ -15,6 +15,7 @@ use super::PropertiesUi;
 use crate::layout::model::{
     jolly_width_mm, m_to_mm, mm_to_m, quarter_turns, rotation_from_turns, CornerStyle, DoorStyle,
     Furniture, Kind, LegStyle, PipeColor, Placement, Room, Selection, JOLLY_MIN_MM,
+    PIPE_MAX_DIAMETER_MM, PIPE_MAX_LENGTH_MM, PIPE_MIN_DIAMETER_MM, PIPE_MIN_LENGTH_MM,
     PIPE_PAIR_GAP_MM,
 };
 use crate::theme;
@@ -144,16 +145,18 @@ fn draw_properties(
         let mut width = furniture.width_mm;
         let mut height = furniture.height_mm;
         let mut depth = furniture.depth_mm;
-        if mm_row(ui, "Width", &mut width, 50.0..=6000.0) {
+        let (min_w, max_w) = furniture.kind.width_bounds_mm();
+        let (min_h, max_h) = furniture.kind.height_bounds_mm();
+        let (min_d, max_d) = furniture.kind.depth_bounds_mm();
+        if mm_row(ui, "Width", &mut width, min_w..=max_w) {
             furniture.width_mm = width;
             furniture.dirty = true;
         }
-        let min_height = furniture.kind.min_height_mm();
-        if mm_row(ui, "Height", &mut height, min_height..=4000.0) {
+        if mm_row(ui, "Height", &mut height, min_h..=max_h) {
             furniture.height_mm = height;
             furniture.dirty = true;
         }
-        if mm_row(ui, "Depth", &mut depth, 50.0..=3000.0) {
+        if mm_row(ui, "Depth", &mut depth, min_d..=max_d) {
             furniture.depth_mm = depth;
             furniture.dirty = true;
         }
@@ -288,7 +291,7 @@ fn draw_pipe_size(ui: &mut egui::Ui, furniture: &mut Furniture) {
         furniture.height_mm
     };
     let mut diameter = furniture.depth_mm;
-    if mm_row(ui, "Length", &mut length, 100.0..=10000.0) {
+    if mm_row(ui, "Length", &mut length, PIPE_MIN_LENGTH_MM..=PIPE_MAX_LENGTH_MM) {
         if horizontal {
             furniture.width_mm = length;
         } else {
@@ -296,7 +299,12 @@ fn draw_pipe_size(ui: &mut egui::Ui, furniture: &mut Furniture) {
         }
         furniture.dirty = true;
     }
-    if mm_row(ui, "Diameter", &mut diameter, 8.0..=200.0) {
+    if mm_row(
+        ui,
+        "Diameter",
+        &mut diameter,
+        PIPE_MIN_DIAMETER_MM..=PIPE_MAX_DIAMETER_MM,
+    ) {
         furniture.depth_mm = diameter;
         if count < 2 {
             if horizontal {

@@ -206,8 +206,46 @@ impl Kind {
     pub fn min_height_mm(self) -> f32 {
         match self {
             Kind::Countertop | Kind::Tabletop | Kind::InductionHob => 4.0,
-            Kind::Pipe { .. } => 8.0,
+            Kind::Pipe { .. } => PIPE_MIN_DIAMETER_MM,
             _ => 50.0,
+        }
+    }
+
+    /// Allowed `(min, max)` width in mm. Horizontal pipes run along X up to
+    /// [`PIPE_MAX_LENGTH_MM`], while vertical pipes can be as narrow as
+    /// [`PIPE_MIN_DIAMETER_MM`].
+    pub fn width_bounds_mm(self) -> (f32, f32) {
+        match self {
+            Kind::Pipe {
+                horizontal: true, ..
+            } => (PIPE_MIN_DIAMETER_MM, PIPE_MAX_LENGTH_MM),
+            Kind::Pipe {
+                horizontal: false, ..
+            } => (PIPE_MIN_DIAMETER_MM, 6000.0),
+            _ => (50.0, 6000.0),
+        }
+    }
+
+    /// Allowed `(min, max)` height in mm. Slabs go down to 4 mm, and vertical
+    /// pipes run along Y up to [`PIPE_MAX_LENGTH_MM`].
+    pub fn height_bounds_mm(self) -> (f32, f32) {
+        match self {
+            Kind::Pipe {
+                horizontal: false, ..
+            } => (PIPE_MIN_DIAMETER_MM, PIPE_MAX_LENGTH_MM),
+            Kind::Pipe {
+                horizontal: true, ..
+            } => (PIPE_MIN_DIAMETER_MM, 4000.0),
+            _ => (self.min_height_mm(), 4000.0),
+        }
+    }
+
+    /// Allowed `(min, max)` depth in mm. Pipe depth is its diameter, so it
+    /// can drop down to [`PIPE_MIN_DIAMETER_MM`].
+    pub fn depth_bounds_mm(self) -> (f32, f32) {
+        match self {
+            Kind::Pipe { .. } => (PIPE_MIN_DIAMETER_MM, 3000.0),
+            _ => (50.0, 3000.0),
         }
     }
 
@@ -370,6 +408,14 @@ const fn default_pipe_count() -> u8 {
 
 /// Default pipe thickness. Depth on a pipe piece is this diameter.
 pub const PIPE_DIAMETER_MM: f32 = 20.0;
+/// Smallest pipe diameter allowed in the editor and saved files.
+pub const PIPE_MIN_DIAMETER_MM: f32 = 8.0;
+/// Largest pipe diameter allowed in the editor.
+pub const PIPE_MAX_DIAMETER_MM: f32 = 200.0;
+/// Shortest pipe run allowed in the editor.
+pub const PIPE_MIN_LENGTH_MM: f32 = 100.0;
+/// Longest pipe run allowed in the editor and saved files.
+pub const PIPE_MAX_LENGTH_MM: f32 = 10000.0;
 /// Extra width or height between the outer faces of a pair of pipes.
 pub const PIPE_PAIR_GAP_MM: f32 = 80.0;
 

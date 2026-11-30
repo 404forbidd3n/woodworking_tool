@@ -278,10 +278,12 @@ impl ProjectFile {
                     LegStyle::None
                 };
             }
-            piece.width_mm = finite_or(piece.width_mm, 600.0).clamp(50.0, 6000.0);
-            piece.height_mm =
-                finite_or(piece.height_mm, 720.0).clamp(piece.kind.min_height_mm(), 4000.0);
-            piece.depth_mm = finite_or(piece.depth_mm, 560.0).clamp(50.0, 3000.0);
+            let (min_w, max_w) = piece.kind.width_bounds_mm();
+            let (min_h, max_h) = piece.kind.height_bounds_mm();
+            let (min_d, max_d) = piece.kind.depth_bounds_mm();
+            piece.width_mm = finite_or(piece.width_mm, 600.0).clamp(min_w, max_w);
+            piece.height_mm = finite_or(piece.height_mm, 720.0).clamp(min_h, max_h);
+            piece.depth_mm = finite_or(piece.depth_mm, 560.0).clamp(min_d, max_d);
             piece.x_mm = finite_or(piece.x_mm, 0.0);
             piece.y_mm = finite_or(piece.y_mm, 0.0);
             piece.z_mm = finite_or(piece.z_mm, 0.0);
