@@ -6,6 +6,8 @@
 //! [`CustomType::scaled_solids`] stretches every board so the whole block
 //! fits the width/height/depth typed into the Properties panel.
 
+use std::ops::RangeInclusive;
+
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -167,28 +169,46 @@ pub struct CustomBoard {
 }
 
 impl CustomBoard {
+    /// Allowed width, height, and depth of a board, in millimetres.
+    pub const SIZE_RANGE_MM: RangeInclusive<f32> = 1.0..=4000.0;
+    /// Allowed X, Y, and Z position of a board centre, in millimetres.
+    pub const POSITION_RANGE_MM: RangeInclusive<f32> = -10000.0..=10000.0;
+    /// Allowed width and height of a box opening, in millimetres. Zero means solid.
+    pub const HOLE_SIZE_RANGE_MM: RangeInclusive<f32> = 0.0..=4000.0;
+    /// Allowed offset of a box opening from the board centre, in millimetres.
+    pub const HOLE_OFFSET_RANGE_MM: RangeInclusive<f32> = -4000.0..=4000.0;
+
     /// Clamp every number into a sane range, fold `turns` into `yaw_deg`, and
     /// make sure only legs carry a leg style.
     pub fn sanitize(&mut self) {
-        self.width_mm = finite_or(self.width_mm, 18.0).clamp(1.0, 4000.0);
-        self.height_mm = finite_or(self.height_mm, 18.0).clamp(1.0, 4000.0);
-        self.depth_mm = finite_or(self.depth_mm, 18.0).clamp(1.0, 4000.0);
-        self.x_mm = finite_or(self.x_mm, 0.0).clamp(-10000.0, 10000.0);
-        self.y_mm = finite_or(self.y_mm, 0.0).clamp(-10000.0, 10000.0);
-        self.z_mm = finite_or(self.z_mm, 0.0).clamp(-10000.0, 10000.0);
+        self.width_mm = clamp_in(finite_or(self.width_mm, 18.0), Self::SIZE_RANGE_MM);
+        self.height_mm = clamp_in(finite_or(self.height_mm, 18.0), Self::SIZE_RANGE_MM);
+        self.depth_mm = clamp_in(finite_or(self.depth_mm, 18.0), Self::SIZE_RANGE_MM);
+        self.x_mm = clamp_in(finite_or(self.x_mm, 0.0), Self::POSITION_RANGE_MM);
+        self.y_mm = clamp_in(finite_or(self.y_mm, 0.0), Self::POSITION_RANGE_MM);
+        self.z_mm = clamp_in(finite_or(self.z_mm, 0.0), Self::POSITION_RANGE_MM);
         self.yaw_deg = wrap_degrees(finite_or(self.yaw_deg, 0.0) + f32::from(self.turns) * 90.0);
         self.pitch_deg = wrap_degrees(finite_or(self.pitch_deg, 0.0));
         self.roll_deg = wrap_degrees(finite_or(self.roll_deg, 0.0));
         self.turns = 0;
-        self.hole_width_mm = finite_or(self.hole_width_mm, 0.0).clamp(0.0, 4000.0);
-        self.hole_height_mm = finite_or(self.hole_height_mm, 0.0).clamp(0.0, 4000.0);
-        self.hole_x_mm = finite_or(self.hole_x_mm, 0.0).clamp(-4000.0, 4000.0);
-        self.hole_y_mm = finite_or(self.hole_y_mm, 0.0).clamp(-4000.0, 4000.0);
+        self.hole_width_mm =
+            clamp_in(finite_or(self.hole_width_mm, 0.0), Self::HOLE_SIZE_RANGE_MM);
+        self.hole_height_mm =
+            clamp_in(finite_or(self.hole_height_mm, 0.0), Self::HOLE_SIZE_RANGE_MM);
+        self.hole_x_mm = clamp_in(finite_or(self.hole_x_mm, 0.0), Self::HOLE_OFFSET_RANGE_MM);
+        self.hole_y_mm = clamp_in(finite_or(self.hole_y_mm, 0.0), Self::HOLE_OFFSET_RANGE_MM);
         if self.role != CustomRole::Leg {
             self.leg = LegStyle::None;
         } else if self.leg == LegStyle::None {
             self.leg = LegStyle::Plastic100;
         }
+    }
+
+    /// Sanitize edited fields into their allowed ranges and keep the lowest
+    /// corner on or above the floor.
+    pub fn sanitize_and_rest(&mut self) {
+        self.sanitize();
+        self.rest_on_floor();
     }
 
     /// Yaw, then pitch, then roll. Pitch lifts the depth edge, which is the
@@ -339,6 +359,11 @@ fn placed(
     board.y_mm = y_mm;
     board.z_mm = z_mm;
     board
+}
+
+/// Clamp `value` into `range`.
+fn clamp_in(value: f32, range: RangeInclusive<f32>) -> f32 {
+    value.clamp(*range.start(), *range.end())
 }
 
 /// Wrap an angle into -180°..=180°.

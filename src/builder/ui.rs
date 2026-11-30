@@ -1,5 +1,7 @@
 //! Controls for the block being built. The 3D view is the rest of the window.
 
+use std::ops::RangeInclusive;
+
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContext};
 
@@ -275,22 +277,23 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
             if deg_field(ui, "Yaw", &mut board.yaw_deg)
                 | deg_field(ui, "Pitch", &mut board.pitch_deg)
                 | deg_field(ui, "Roll", &mut board.roll_deg)
-                | mm_field(ui, "Width", &mut board.width_mm)
-                | mm_field(ui, "Height", &mut board.height_mm)
-                | mm_field(ui, "Depth", &mut board.depth_mm)
-                | mm_field(ui, "X", &mut board.x_mm)
-                | mm_field(ui, "Y", &mut board.y_mm)
-                | mm_field(ui, "Z", &mut board.z_mm)
+                | mm_field(ui, BoardField::Width, &mut board.width_mm)
+                | mm_field(ui, BoardField::Height, &mut board.height_mm)
+                | mm_field(ui, BoardField::Depth, &mut board.depth_mm)
+                | mm_field(ui, BoardField::X, &mut board.x_mm)
+                | mm_field(ui, BoardField::Y, &mut board.y_mm)
+                | mm_field(ui, BoardField::Z, &mut board.z_mm)
             {
-                board.rest_on_floor();
+                board.sanitize_and_rest();
                 plan.mesh_dirty = true;
             }
             if board.shape == BoardShape::Box
-                && (mm_field(ui, "Hole W", &mut board.hole_width_mm)
-                    | mm_field(ui, "Hole H", &mut board.hole_height_mm)
-                    | mm_field(ui, "Hole X", &mut board.hole_x_mm)
-                    | mm_field(ui, "Hole Y", &mut board.hole_y_mm))
+                && (mm_field(ui, BoardField::HoleWidth, &mut board.hole_width_mm)
+                    | mm_field(ui, BoardField::HoleHeight, &mut board.hole_height_mm)
+                    | mm_field(ui, BoardField::HoleX, &mut board.hole_x_mm)
+                    | mm_field(ui, BoardField::HoleY, &mut board.hole_y_mm))
             {
+                board.sanitize_and_rest();
                 plan.mesh_dirty = true;
             }
             if plan.boards[index].shape == BoardShape::Box {
@@ -342,17 +345,122 @@ fn deg_field(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
     .inner
 }
 
-/// Labeled millimeter field. Returns `true` when edited.
-fn mm_field(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
+/// Millimeter fields shown in the selected-board inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoardField {
+    Width,
+    Height,
+    Depth,
+    X,
+    Y,
+    Z,
+    HoleWidth,
+    HoleHeight,
+    HoleX,
+    HoleY,
+}
+
+impl BoardField {
+    /// Label displayed next to the field.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Width => "Width",
+            Self::Height => "Height",
+            Self::Depth => "Depth",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::HoleWidth => "Hole W",
+            Self::HoleHeight => "Hole H",
+            Self::HoleX => "Hole X",
+            Self::HoleY => "Hole Y",
+        }
+    }
+
+    /// Allowed millimeter range for this field, shared with [`CustomBoard::sanitize`].
+    pub(crate) const fn range_mm(self) -> RangeInclusive<f32> {
+        match self {
+            Self::Width | Self::Height | Self::Depth => CustomBoard::SIZE_RANGE_MM,
+            Self::X | Self::Y | Self::Z => CustomBoard::POSITION_RANGE_MM,
+            Self::HoleWidth | Self::HoleHeight => CustomBoard::HOLE_SIZE_RANGE_MM,
+            Self::HoleX | Self::HoleY => CustomBoard::HOLE_OFFSET_RANGE_MM,
+        }
+    }
+}
+
+/// Labeled millimeter field clamped to the field's allowed range. Returns
+/// `true` when edited.
+fn mm_field(ui: &mut egui::Ui, field: BoardField, value: &mut f32) -> bool {
     ui.horizontal(|ui| {
-        ui.add_sized([52.0, 18.0], egui::Label::new(label));
+        ui.add_sized([52.0, 18.0], egui::Label::new(field.label()));
         ui.add(
             egui::DragValue::new(value)
-                .range(-10000.0..=4000.0)
+                .range(field.range_mm())
                 .speed(1.0)
                 .suffix(" mm"),
         )
         .changed()
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_field_ranges_match_custom_board_bounds() {
+        for field in [BoardField::Width, BoardField::Height, BoardField::Depth] {
+            let range = field.range_mm();
+            assert_eq!(range, CustomBoard::SIZE_RANGE_MM, "{field:?}");
+            assert_eq!(range, 1.0..=4000.0, "{field:?}");
+            assert!(*range.start() > 0.0, "{field:?} must disallow <= 0");
+            assert!(!range.contains(&0.0), "{field:?} must disallow 0");
+            assert!(!range.contains(&-1.0), "{field:?} must disallow negatives");
+            assert!(range.contains(&1.0), "{field:?} must allow min size");
+            assert!(range.contains(&4000.0), "{field:?} must allow max size");
+        }
+
+        for field in [BoardField::HoleWidth, BoardField::HoleHeight] {
+            let range = field.range_mm();
+            assert_eq!(range, CustomBoard::HOLE_SIZE_RANGE_MM, "{field:?}");
+            assert_eq!(range, 0.0..=4000.0, "{field:?}");
+            assert!(!range.contains(&-0.1), "{field:?} must disallow negatives");
+            assert!(range.contains(&0.0), "{field:?} must allow 0 (solid)");
+            assert!(range.contains(&4000.0), "{field:?} must allow max hole size");
+        }
+
+        for field in [BoardField::X, BoardField::Y, BoardField::Z] {
+            let range = field.range_mm();
+            assert_eq!(range, CustomBoard::POSITION_RANGE_MM, "{field:?}");
+            assert_eq!(range, -10000.0..=10000.0, "{field:?}");
+            assert_eq!(*range.start(), -*range.end(), "{field:?} must be symmetric");
+        }
+
+        for field in [BoardField::HoleX, BoardField::HoleY] {
+            let range = field.range_mm();
+            assert_eq!(range, CustomBoard::HOLE_OFFSET_RANGE_MM, "{field:?}");
+            assert_eq!(range, -4000.0..=4000.0, "{field:?}");
+            assert_eq!(*range.start(), -*range.end(), "{field:?} must be symmetric");
+        }
+    }
+
+    #[test]
+    fn board_field_labels_cover_all_inspector_fields() {
+        let cases = [
+            (BoardField::Width, "Width"),
+            (BoardField::Height, "Height"),
+            (BoardField::Depth, "Depth"),
+            (BoardField::X, "X"),
+            (BoardField::Y, "Y"),
+            (BoardField::Z, "Z"),
+            (BoardField::HoleWidth, "Hole W"),
+            (BoardField::HoleHeight, "Hole H"),
+            (BoardField::HoleX, "Hole X"),
+            (BoardField::HoleY, "Hole Y"),
+        ];
+        for (field, expected) in cases {
+            assert_eq!(field.label(), expected);
+        }
+    }
 }

@@ -859,3 +859,117 @@ fn a_triangle_wall_keeps_its_shape() {
     assert_eq!(solids.len(), 1);
     assert_eq!(solids[0].shape, BoardShape::Triangle);
 }
+
+#[test]
+fn custom_board_sanitize_and_rest_clamps_sizes_holes_and_positions() {
+    let mut low = CustomBoard {
+        width_mm: -250.0,
+        height_mm: 0.0,
+        depth_mm: -0.5,
+        x_mm: -25000.0,
+        y_mm: -500.0,
+        z_mm: -12000.0,
+        hole_width_mm: -120.0,
+        hole_height_mm: -0.1,
+        hole_x_mm: -9000.0,
+        hole_y_mm: -4001.0,
+        ..CustomRole::Door.default_board()
+    };
+    low.sanitize_and_rest();
+    assert_eq!((low.width_mm, low.height_mm, low.depth_mm), (1.0, 1.0, 1.0));
+    assert_eq!((low.x_mm, low.y_mm, low.z_mm), (-10000.0, 0.5, -10000.0));
+    assert_eq!((low.hole_width_mm, low.hole_height_mm), (0.0, 0.0));
+    assert_eq!((low.hole_x_mm, low.hole_y_mm), (-4000.0, -4000.0));
+
+    let mut high = CustomBoard {
+        width_mm: 9999.0,
+        height_mm: 5000.0,
+        depth_mm: 4001.0,
+        x_mm: 15000.0,
+        y_mm: 20000.0,
+        z_mm: 10001.0,
+        hole_width_mm: 8000.0,
+        hole_height_mm: 4500.0,
+        hole_x_mm: 7500.0,
+        hole_y_mm: 4001.0,
+        ..CustomRole::Door.default_board()
+    };
+    high.sanitize_and_rest();
+    assert_eq!(
+        (high.width_mm, high.height_mm, high.depth_mm),
+        (4000.0, 4000.0, 4000.0)
+    );
+    assert_eq!((high.x_mm, high.y_mm, high.z_mm), (10000.0, 10000.0, 10000.0));
+    assert_eq!((high.hole_width_mm, high.hole_height_mm), (4000.0, 4000.0));
+    assert_eq!((high.hole_x_mm, high.hole_y_mm), (4000.0, 4000.0));
+}
+
+#[test]
+fn custom_board_sanitize_and_rest_replaces_non_finite_values() {
+    let mut board = CustomBoard {
+        width_mm: f32::NAN,
+        height_mm: f32::INFINITY,
+        depth_mm: f32::NEG_INFINITY,
+        x_mm: f32::NAN,
+        y_mm: f32::NEG_INFINITY,
+        z_mm: f32::INFINITY,
+        yaw_deg: f32::NAN,
+        pitch_deg: f32::INFINITY,
+        roll_deg: f32::NEG_INFINITY,
+        hole_width_mm: f32::NAN,
+        hole_height_mm: f32::INFINITY,
+        hole_x_mm: f32::NEG_INFINITY,
+        hole_y_mm: f32::NAN,
+        ..CustomRole::Plank.default_board()
+    };
+    board.sanitize_and_rest();
+    assert_eq!(
+        (board.width_mm, board.height_mm, board.depth_mm),
+        (18.0, 18.0, 18.0)
+    );
+    assert_eq!((board.x_mm, board.y_mm, board.z_mm), (0.0, 9.0, 0.0));
+    assert_eq!((board.yaw_deg, board.pitch_deg, board.roll_deg), (0.0, 0.0, 0.0));
+    assert_eq!((board.hole_width_mm, board.hole_height_mm), (0.0, 0.0));
+    assert_eq!((board.hole_x_mm, board.hole_y_mm), (0.0, 0.0));
+}
+
+#[test]
+fn custom_board_sanitize_and_rest_keeps_tilted_board_above_floor() {
+    let mut pitched = CustomBoard {
+        width_mm: 80.0,
+        height_mm: 18.0,
+        depth_mm: 200.0,
+        x_mm: 120.0,
+        y_mm: 0.0,
+        z_mm: -40.0,
+        yaw_deg: 25.0,
+        pitch_deg: 90.0,
+        roll_deg: 0.0,
+        ..CustomRole::Plank.default_board()
+    };
+    pitched.sanitize_and_rest();
+    assert!((pitched.y_mm - 100.0).abs() < 0.2, "pitched y={}", pitched.y_mm);
+    assert_eq!((pitched.x_mm, pitched.z_mm), (120.0, -40.0));
+    assert!((pitched.yaw_deg - 25.0).abs() < 1.0e-4);
+    assert!((pitched.pitch_deg - 90.0).abs() < 1.0e-4);
+
+    let mut rolled = CustomBoard {
+        width_mm: 400.0,
+        height_mm: 20.0,
+        depth_mm: 100.0,
+        y_mm: -100.0,
+        pitch_deg: 30.0,
+        roll_deg: 45.0,
+        ..CustomRole::Plank.default_board()
+    };
+    rolled.sanitize_and_rest();
+    let clearance = rolled.world_half_mm().y;
+    assert!(clearance > 100.0, "tilted clearance should exceed flat half-height");
+    assert!((rolled.y_mm - clearance).abs() < 1.0e-4);
+
+    // A board already floating above its floor clearance keeps its elevation.
+    let mut elevated = rolled.clone();
+    elevated.y_mm = 850.0;
+    elevated.sanitize_and_rest();
+    assert_eq!(elevated.y_mm, 850.0);
+}
