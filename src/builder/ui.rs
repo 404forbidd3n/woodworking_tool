@@ -24,6 +24,23 @@ pub fn draw(
     let ctx = context.get_mut();
     theme::apply_theme(ctx);
 
+    let redo_modifiers = egui::Modifiers {
+        command: true,
+        shift: true,
+        ..default()
+    };
+    let redo_shortcut = ctx.input_mut(|input| {
+        input.consume_key(redo_modifiers, egui::Key::Z)
+            || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+    });
+    let undo_shortcut = !redo_shortcut
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+    if undo_shortcut && plan.undo() {
+        plan.status = "Undone.".into();
+    } else if redo_shortcut && plan.redo() {
+        plan.status = "Redone.".into();
+    }
+
     let mut viewport_ui = egui::Ui::new(
         ctx.clone(),
         "component_viewport".into(),
@@ -44,11 +61,13 @@ pub fn draw(
         .default_size(360.0)
         .max_size(side_max)
         .frame(theme::sidebar_frame())
-        .show(&mut viewport_ui, |ui| draw_sidebar(ui, &mut plan, &library));
+        .show(&mut viewport_ui, |ui| {
+            draw_sidebar(ui, &mut plan, &mut library)
+        });
     chrome.sidebar = side.response.rect.right();
 }
 
-/// Title, Save type, New block, and the status message.
+/// Title, Save type, New block, Undo / Redo, and the status message.
 fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut CustomLibrary) {
     ui.horizontal(|ui| {
         ui.label(
@@ -61,11 +80,21 @@ fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut Custo
             library.save_plan(plan);
         }
         if ui.button("New block").clicked() {
-            plan.name = "New block".into();
-            plan.boards.clear();
-            plan.selected = None;
-            plan.mesh_dirty = true;
-            plan.status = "Started an empty block.".into();
+            plan.new_block();
+        }
+        if ui
+            .add_enabled(plan.can_undo(), egui::Button::new("Undo"))
+            .clicked()
+            && plan.undo()
+        {
+            plan.status = "Undone.".into();
+        }
+        if ui
+            .add_enabled(plan.can_redo(), egui::Button::new("Redo"))
+            .clicked()
+            && plan.redo()
+        {
+            plan.status = "Redone.".into();
         }
         if !plan.status.is_empty() {
             ui.label(egui::RichText::new(plan.status.as_str()).color(theme::muted()));
@@ -75,13 +104,13 @@ fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut Custo
 
 /// Everything on the left: help text, name, "Add a board" buttons, the list
 /// of boards, saved types, and the editor for the selected board.
-fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLibrary) {
+fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut CustomLibrary) {
     egui::ScrollArea::vertical()
         .id_salt("component_sidebar")
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Drag a board to move it. Shift-drag raises it. Arrow keys nudge it, or pan the camera when nothing is selected. Ctrl+arrows pans too. Middle-drag or Alt-drag orbits. Right-drag pans. Delete removes the selected board.",
+                    "Drag a board to move it. Shift-drag raises it. Arrow keys nudge it, or pan the camera when nothing is selected. Ctrl+arrows pans too. Middle-drag or Alt-drag orbits. Right-drag pans. R rotates, D duplicates, and Delete removes the selected board.",
                 )
                 .color(theme::muted()),
             );
@@ -100,9 +129,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                         let mut board = role.default_board();
                         let count = plan.boards.iter().filter(|saved| saved.role == role).count();
                         board.x_mm += count as f32 * 40.0;
-                        plan.boards.push(board);
-                        plan.selected = Some(plan.boards.len() - 1);
-                        plan.mesh_dirty = true;
+                        push_board(plan, board);
                     }
                 }
             });
@@ -136,6 +163,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                 }
             });
             if ui.button("Add drawer").clicked() {
+                plan.record_undo();
                 let count = plan
                     .boards
                     .iter()
@@ -171,6 +199,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                             .clicked()
                         {
                             plan.selected = Some(index);
+                            plan.ui_field_editing = None;
                         }
                         if ui.button("Delete").clicked() {
                             remove = Some(index);
@@ -194,20 +223,65 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                 );
             } else {
                 let mut load = None;
+                let mut rename_start = None;
+                let mut rename_commit = None;
+                let mut rename_cancel = false;
+                let mut delete = None;
                 for block in &library.types {
-                    if ui
-                        .selectable_label(plan.name == block.name, block.name.as_str())
-                        .clicked()
-                    {
-                        load = Some(block.clone());
+                    if plan.rename_target.as_deref() == Some(block.name.as_str()) {
+                        ui.horizontal(|ui| {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut plan.rename_draft)
+                                    .desired_width(150.0),
+                            );
+                            let enter = response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let escape =
+                                ui.input(|input| input.key_pressed(egui::Key::Escape));
+                            if ui.small_button("Save").clicked() || enter {
+                                rename_commit =
+                                    Some((block.name.clone(), plan.rename_draft.clone()));
+                            }
+                            if ui.small_button("Cancel").clicked() || escape {
+                                rename_cancel = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(plan.name == block.name, block.name.as_str())
+                                .clicked()
+                            {
+                                load = Some(block.clone());
+                            }
+                            if ui.small_button("Rename").clicked() {
+                                rename_start = Some(block.name.clone());
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                delete = Some(block.name.clone());
+                            }
+                        });
                     }
                 }
                 if let Some(block) = load {
                     plan.load_type(&block);
                 }
+                if let Some(name) = rename_start {
+                    plan.begin_rename(&name);
+                }
+                if rename_cancel {
+                    plan.cancel_rename();
+                }
+                if let Some((old_name, new_name)) = rename_commit {
+                    library.rename_type(&old_name, &new_name, plan);
+                }
+                if let Some(name) = delete {
+                    library.delete_type(&name, plan);
+                }
             }
 
             let Some(index) = plan.selected.filter(|index| *index < plan.boards.len()) else {
+                plan.ui_field_editing = None;
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("Select a board, or add one.")
@@ -228,6 +302,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                         .clicked()
                         && plan.boards[index].role != role
                     {
+                        plan.record_undo();
                         plan.boards[index].role = role;
                         if role == CustomRole::Leg && plan.boards[index].leg == LegStyle::None {
                             plan.boards[index].leg = LegStyle::Plastic100;
@@ -244,6 +319,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                         .clicked()
                         && plan.boards[index].shape != shape
                     {
+                        plan.record_undo();
                         plan.boards[index].shape = shape;
                         plan.boards[index].rest_on_floor();
                         plan.mesh_dirty = true;
@@ -265,6 +341,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                             .clicked()
                             && plan.boards[index].leg != style
                         {
+                            plan.record_undo();
                             plan.boards[index].leg = style;
                             plan.boards[index].height_mm = style.height_mm().max(40.0);
                             plan.boards[index].rest_on_floor();
@@ -273,28 +350,39 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                     }
                 });
             }
+            let before_fields = plan.snapshot();
             let board = &mut plan.boards[index];
-            if deg_field(ui, "Yaw", &mut board.yaw_deg)
-                | deg_field(ui, "Pitch", &mut board.pitch_deg)
-                | deg_field(ui, "Roll", &mut board.roll_deg)
-                | mm_field(ui, BoardField::Width, &mut board.width_mm)
-                | mm_field(ui, BoardField::Height, &mut board.height_mm)
-                | mm_field(ui, BoardField::Depth, &mut board.depth_mm)
-                | mm_field(ui, BoardField::X, &mut board.x_mm)
-                | mm_field(ui, BoardField::Y, &mut board.y_mm)
-                | mm_field(ui, BoardField::Z, &mut board.z_mm)
-            {
-                board.sanitize_and_rest();
-                plan.mesh_dirty = true;
+            let mut field_edit = FieldEdit::default();
+            field_edit |= deg_field(ui, "Yaw", &mut board.yaw_deg);
+            field_edit |= deg_field(ui, "Pitch", &mut board.pitch_deg);
+            field_edit |= deg_field(ui, "Roll", &mut board.roll_deg);
+            field_edit |= mm_field(ui, BoardField::Width, &mut board.width_mm);
+            field_edit |= mm_field(ui, BoardField::Height, &mut board.height_mm);
+            field_edit |= mm_field(ui, BoardField::Depth, &mut board.depth_mm);
+            field_edit |= mm_field(ui, BoardField::X, &mut board.x_mm);
+            field_edit |= mm_field(ui, BoardField::Y, &mut board.y_mm);
+            field_edit |= mm_field(ui, BoardField::Z, &mut board.z_mm);
+            if board.shape == BoardShape::Box {
+                field_edit |= mm_field(ui, BoardField::HoleWidth, &mut board.hole_width_mm);
+                field_edit |= mm_field(ui, BoardField::HoleHeight, &mut board.hole_height_mm);
+                field_edit |= mm_field(ui, BoardField::HoleX, &mut board.hole_x_mm);
+                field_edit |= mm_field(ui, BoardField::HoleY, &mut board.hole_y_mm);
             }
-            if board.shape == BoardShape::Box
-                && (mm_field(ui, BoardField::HoleWidth, &mut board.hole_width_mm)
-                    | mm_field(ui, BoardField::HoleHeight, &mut board.hole_height_mm)
-                    | mm_field(ui, BoardField::HoleX, &mut board.hole_x_mm)
-                    | mm_field(ui, BoardField::HoleY, &mut board.hole_y_mm))
-            {
+            if let Some(label) = field_edit.changed {
                 board.sanitize_and_rest();
-                plan.mesh_dirty = true;
+                let changed = *board != before_fields.boards[index];
+                if changed {
+                    let key = Some((index, label));
+                    if plan.ui_field_editing != key {
+                        plan.push_undo_snapshot(before_fields);
+                        plan.ui_field_editing = key;
+                    }
+                    plan.mesh_dirty = true;
+                }
+            }
+            let active_key = field_edit.active.map(|label| (index, label));
+            if active_key != plan.ui_field_editing {
+                plan.ui_field_editing = None;
             }
             if plan.boards[index].shape == BoardShape::Box {
                 ui.label(
@@ -304,14 +392,20 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &CustomLib
                     .color(theme::muted()),
                 );
             }
-            if ui.button("Delete board").clicked() {
-                plan.remove_board(index);
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Duplicate board").clicked() {
+                    plan.duplicate_board(index);
+                }
+                if ui.button("Delete board").clicked() {
+                    plan.remove_board(index);
+                }
+            });
         });
 }
 
-/// Add a board and select it.
+/// Add a board, select it, and record undo.
 fn push_board(plan: &mut ComponentPlan, board: CustomBoard) {
+    plan.record_undo();
     plan.boards.push(board);
     plan.selected = Some(plan.boards.len() - 1);
     plan.mesh_dirty = true;
@@ -330,17 +424,39 @@ fn triangle_wall(shape: BoardShape) -> CustomBoard {
     board
 }
 
-/// Labeled angle field, -180° to 180°. Returns `true` when edited.
-fn deg_field(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
+/// Edit state returned by numeric inspector fields so continuous drags coalesce
+/// into a single undo entry per field.
+#[derive(Clone, Copy, Default)]
+struct FieldEdit {
+    changed: Option<&'static str>,
+    active: Option<&'static str>,
+}
+
+impl std::ops::BitOrAssign for FieldEdit {
+    fn bitor_assign(&mut self, rhs: Self) {
+        if self.changed.is_none() {
+            self.changed = rhs.changed;
+        }
+        if self.active.is_none() {
+            self.active = rhs.active;
+        }
+    }
+}
+
+/// Labeled angle field, -180° to 180°.
+fn deg_field(ui: &mut egui::Ui, label: &'static str, value: &mut f32) -> FieldEdit {
     ui.horizontal(|ui| {
         ui.add_sized([52.0, 18.0], egui::Label::new(label));
-        ui.add(
+        let response = ui.add(
             egui::DragValue::new(value)
                 .range(-180.0..=180.0)
                 .speed(0.5)
                 .suffix("°"),
-        )
-        .changed()
+        );
+        FieldEdit {
+            changed: response.changed().then_some(label),
+            active: (response.dragged() || response.has_focus()).then_some(label),
+        }
     })
     .inner
 }
@@ -388,18 +504,21 @@ impl BoardField {
     }
 }
 
-/// Labeled millimeter field clamped to the field's allowed range. Returns
-/// `true` when edited.
-fn mm_field(ui: &mut egui::Ui, field: BoardField, value: &mut f32) -> bool {
+/// Labeled millimeter field clamped to the field's allowed range.
+fn mm_field(ui: &mut egui::Ui, field: BoardField, value: &mut f32) -> FieldEdit {
+    let label = field.label();
     ui.horizontal(|ui| {
-        ui.add_sized([52.0, 18.0], egui::Label::new(field.label()));
-        ui.add(
+        ui.add_sized([52.0, 18.0], egui::Label::new(label));
+        let response = ui.add(
             egui::DragValue::new(value)
                 .range(field.range_mm())
                 .speed(1.0)
                 .suffix(" mm"),
-        )
-        .changed()
+        );
+        FieldEdit {
+            changed: response.changed().then_some(label),
+            active: (response.dragged() || response.has_focus()).then_some(label),
+        }
     })
     .inner
 }

@@ -28,6 +28,8 @@ pub use ui::draw as ui_draw;
 pub const BUILDER_LAYER: usize = 1;
 /// Parked away from the room as well, in case a mesh misses its layer.
 pub const BUILDER_OFFSET: Vec3 = Vec3::new(40.0, 0.0, 0.0);
+/// Maximum number of undo/redo snapshots kept for [`ComponentPlan`].
+pub const PLAN_HISTORY_LIMIT: usize = 20;
 
 /// Runs only for the component planner window.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
@@ -214,6 +216,7 @@ pub(crate) struct BuilderDrag {
     pub plane_y: f32,
     pub cursor: Vec2,
     pub lift_mm: f32,
+    pub undo_recorded: bool,
 }
 
 impl Default for BuilderDrag {
@@ -228,6 +231,7 @@ impl Default for BuilderDrag {
             plane_y: 0.0,
             cursor: Vec2::ZERO,
             lift_mm: 0.0,
+            undo_recorded: false,
         }
     }
 }
@@ -279,6 +283,13 @@ impl BuilderOrbit {
     }
 }
 
+/// One undoable snapshot of the boards and selection in [`ComponentPlan`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlanSnapshot {
+    pub boards: Vec<CustomBoard>,
+    pub selected: Option<usize>,
+}
+
 /// The block currently being edited. It is not in the room until it is saved
 /// and then chosen from Customs.
 #[derive(Resource)]
@@ -290,6 +301,11 @@ pub struct ComponentPlan {
     pub status: String,
     pub(crate) drag: BuilderDrag,
     pub(crate) orbit: BuilderOrbit,
+    pub(crate) rename_target: Option<String>,
+    pub(crate) rename_draft: String,
+    pub(crate) ui_field_editing: Option<(usize, &'static str)>,
+    undo_stack: Vec<PlanSnapshot>,
+    redo_stack: Vec<PlanSnapshot>,
 }
 
 impl Default for ComponentPlan {
@@ -302,17 +318,137 @@ impl Default for ComponentPlan {
             status: String::new(),
             drag: BuilderDrag::default(),
             orbit: BuilderOrbit::default(),
+            rename_target: None,
+            rename_draft: String::new(),
+            ui_field_editing: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 }
 
 impl ComponentPlan {
+    /// Capture the current boards and selection as an undo snapshot.
+    pub(crate) fn snapshot(&self) -> PlanSnapshot {
+        PlanSnapshot {
+            boards: self.boards.clone(),
+            selected: self.selected,
+        }
+    }
+
+    /// Push a pre-captured snapshot onto the undo stack and clear redo.
+    pub(crate) fn push_undo_snapshot(&mut self, snapshot: PlanSnapshot) {
+        if self.undo_stack.len() == PLAN_HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+    }
+
+    /// Save the current plan state before a discrete edit.
+    pub fn record_undo(&mut self) {
+        let snapshot = self.snapshot();
+        self.push_undo_snapshot(snapshot);
+        self.ui_field_editing = None;
+    }
+
+    /// True when at least one undo step is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// True when at least one redo step is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Step back to the previous snapshot. Returns `true` when state changed.
+    pub fn undo(&mut self) -> bool {
+        let Some(target) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        if self.redo_stack.len() == PLAN_HISTORY_LIMIT {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(current);
+        self.boards = target.boards;
+        self.selected = target.selected.filter(|index| *index < self.boards.len());
+        self.mesh_dirty = true;
+        self.drag.kind = DragKind::Idle;
+        self.ui_field_editing = None;
+        true
+    }
+
+    /// Step forward to the next snapshot. Returns `true` when state changed.
+    pub fn redo(&mut self) -> bool {
+        let Some(target) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        if self.undo_stack.len() == PLAN_HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(current);
+        self.boards = target.boards;
+        self.selected = target.selected.filter(|index| *index < self.boards.len());
+        self.mesh_dirty = true;
+        self.drag.kind = DragKind::Idle;
+        self.ui_field_editing = None;
+        true
+    }
+
+    /// Clear all undo and redo history.
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.ui_field_editing = None;
+    }
+
+    /// Reset to an empty block and clear edit history.
+    pub fn new_block(&mut self) {
+        self.name = "New block".into();
+        self.boards.clear();
+        self.selected = None;
+        self.mesh_dirty = true;
+        self.status = "Started an empty block.".into();
+        self.drag.kind = DragKind::Idle;
+        self.clear_history();
+        self.cancel_rename();
+    }
+
+    /// Begin inline renaming for a saved custom type.
+    pub(crate) fn begin_rename(&mut self, name: &str) {
+        self.rename_target = Some(name.to_owned());
+        self.rename_draft = name.to_owned();
+    }
+
+    /// Close the inline rename editor without applying changes.
+    pub(crate) fn cancel_rename(&mut self) {
+        self.rename_target = None;
+        self.rename_draft.clear();
+    }
+
+    /// Clone a board slightly offset along X, select the copy, and record undo.
+    pub fn duplicate_board(&mut self, index: usize) -> Option<usize> {
+        let mut copy = self.boards.get(index)?.clone();
+        self.record_undo();
+        copy.x_mm += 40.0;
+        copy.sanitize_and_rest();
+        self.boards.push(copy);
+        let copy_index = self.boards.len() - 1;
+        self.selected = Some(copy_index);
+        self.mesh_dirty = true;
+        Some(copy_index)
+    }
+
     /// Delete one board and keep the selection pointing at the same board
     /// (or at nothing, if the selected board was the one removed).
     pub fn remove_board(&mut self, index: usize) {
         if index >= self.boards.len() {
             return;
         }
+        self.record_undo();
         self.boards.remove(index);
         self.selected = match self.selected {
             Some(selected) if selected == index => None,
@@ -329,6 +465,9 @@ impl ComponentPlan {
         self.selected = None;
         self.mesh_dirty = true;
         self.status = format!("Editing {}", block.name);
+        self.drag.kind = DragKind::Idle;
+        self.clear_history();
+        self.cancel_rename();
     }
 }
 
@@ -404,6 +543,100 @@ impl CustomLibrary {
         }
         if let Err(error) = self.write() {
             plan.status = format!("Could not save ({error}).");
+        }
+    }
+
+    /// Remove the saved type named `name` and write the updated library to `path`.
+    ///
+    /// Returns `Ok(true)` when removed, `Ok(false)` when no type had that name,
+    /// or `Err` if writing fails (leaving in-memory types unchanged).
+    pub fn delete_type_at_path(&mut self, name: &str, path: &Path) -> Result<bool, String> {
+        let Some(index) = self.types.iter().position(|saved| saved.name == name) else {
+            return Ok(false);
+        };
+        let removed = self.types.remove(index);
+        if let Err(error) = self.write_to_path(path) {
+            self.types.insert(index, removed);
+            return Err(format!("Could not save ({error})."));
+        }
+        Ok(true)
+    }
+
+    /// Delete a saved type from `customs.json` and update `plan.status`.
+    pub fn delete_type(&mut self, name: &str, plan: &mut ComponentPlan) {
+        match self.delete_type_at_path(name, &customs_path()) {
+            Ok(true) => {
+                if plan.rename_target.as_deref() == Some(name) {
+                    plan.cancel_rename();
+                }
+                plan.status = format!("Deleted {name}.");
+            }
+            Ok(false) => {
+                plan.status = format!("{name} was not found.");
+            }
+            Err(error) => {
+                plan.status = error;
+            }
+        }
+    }
+
+    /// Rename a saved type and write the updated library to `path`.
+    ///
+    /// Rejects an empty trimmed name, a missing `old_name`, or a collision with
+    /// a different saved type. Rolls back the in-memory rename if writing fails.
+    pub fn rename_type_at_path(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        path: &Path,
+    ) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Name cannot be empty.".into());
+        }
+        let Some(index) = self.types.iter().position(|saved| saved.name == old_name) else {
+            return Err(format!("{old_name} was not found."));
+        };
+        if self
+            .types
+            .iter()
+            .enumerate()
+            .any(|(i, saved)| i != index && saved.name == trimmed)
+        {
+            return Err(format!("A type named {trimmed} already exists."));
+        }
+        if self.types[index].name == trimmed {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.types[index].name, trimmed.to_owned());
+        if let Err(error) = self.write_to_path(path) {
+            self.types[index].name = previous;
+            return Err(format!("Could not save ({error})."));
+        }
+        Ok(())
+    }
+
+    /// Rename a saved type in `customs.json`, updating `plan.name` when editing
+    /// it and reporting the result in `plan.status`.
+    pub fn rename_type(&mut self, old_name: &str, new_name: &str, plan: &mut ComponentPlan) {
+        let trimmed = new_name.trim();
+        match self.rename_type_at_path(old_name, trimmed, &customs_path()) {
+            Ok(()) => {
+                if plan.name == old_name {
+                    plan.name = trimmed.to_owned();
+                }
+                if plan.rename_target.as_deref() == Some(old_name) {
+                    plan.cancel_rename();
+                }
+                plan.status = if old_name == trimmed {
+                    format!("Kept {trimmed}.")
+                } else {
+                    format!("Renamed {old_name} to {trimmed}.")
+                };
+            }
+            Err(error) => {
+                plan.status = error;
+            }
         }
     }
 
@@ -597,5 +830,411 @@ mod tests {
                 assert_no_tmp_files(&save_dir);
             }
         }
+    }
+
+    #[test]
+    fn custom_library_delete_type_at_path_removes_existing_and_writes_atomically() {
+        let dir = TestTempDir::new("delete_existing");
+        let path = dir.path().join("customs.json");
+        let mut library = CustomLibrary {
+            types: vec![
+                sample_custom_type("Shelf Unit"),
+                sample_custom_type("Corner Box"),
+            ],
+        };
+        library.write_to_path(&path).expect("write initial library");
+
+        let removed = library
+            .delete_type_at_path("Shelf Unit", &path)
+            .expect("delete existing type");
+        assert!(removed);
+        assert_eq!(library.types.len(), 1);
+        assert_eq!(library.types[0].name, "Corner Box");
+        assert_no_tmp_files(dir.path());
+
+        let text = std::fs::read_to_string(&path).expect("read customs.json after delete");
+        let parsed: CustomLibraryFile =
+            serde_json::from_str(&text).expect("parse customs.json after delete");
+        assert_eq!(parsed.types.len(), 1);
+        assert_eq!(parsed.types[0].name, "Corner Box");
+    }
+
+    #[test]
+    fn custom_library_delete_type_at_path_missing_returns_false_without_writing() {
+        let dir = TestTempDir::new("delete_missing");
+        let path = dir.path().join("customs.json");
+        let mut library = CustomLibrary {
+            types: vec![sample_custom_type("Shelf Unit")],
+        };
+
+        let removed = library
+            .delete_type_at_path("Nonexistent", &path)
+            .expect("delete missing type");
+        assert!(!removed);
+        assert_eq!(library.types.len(), 1);
+        assert_eq!(library.types[0].name, "Shelf Unit");
+        assert!(
+            !path.exists(),
+            "missing delete should not write customs.json"
+        );
+    }
+
+    #[test]
+    fn custom_library_delete_type_at_path_rolls_back_on_write_failure() {
+        let dir = TestTempDir::new("delete_rollback");
+        let occupied_dir = dir.path().join("customs_dir");
+        std::fs::create_dir(&occupied_dir).expect("create occupied dir");
+
+        let mut library = CustomLibrary {
+            types: vec![
+                sample_custom_type("First"),
+                sample_custom_type("Second"),
+                sample_custom_type("Third"),
+            ],
+        };
+
+        let err = library
+            .delete_type_at_path("Second", &occupied_dir)
+            .expect_err("writing to directory must fail");
+        assert!(err.contains("Could not save"));
+        let names: Vec<_> = library.types.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["First", "Second", "Third"]);
+        assert_no_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn custom_library_rename_type_at_path_trims_updates_and_writes_atomically() {
+        let dir = TestTempDir::new("rename_success");
+        let path = dir.path().join("customs.json");
+        let mut library = CustomLibrary {
+            types: vec![
+                sample_custom_type("Shelf Unit"),
+                sample_custom_type("Corner Box"),
+            ],
+        };
+        library.write_to_path(&path).expect("write initial library");
+
+        library
+            .rename_type_at_path("Shelf Unit", "  Wall Shelf  ", &path)
+            .expect("rename type");
+        assert_eq!(library.types[0].name, "Wall Shelf");
+        assert_eq!(library.types[1].name, "Corner Box");
+        assert_no_tmp_files(dir.path());
+
+        let text = std::fs::read_to_string(&path).expect("read customs.json after rename");
+        let parsed: CustomLibraryFile =
+            serde_json::from_str(&text).expect("parse customs.json after rename");
+        assert_eq!(parsed.types[0].name, "Wall Shelf");
+        assert_eq!(parsed.types[1].name, "Corner Box");
+    }
+
+    #[test]
+    fn custom_library_rename_type_at_path_rejects_empty_missing_and_duplicate() {
+        let dir = TestTempDir::new("rename_reject");
+        let path = dir.path().join("customs.json");
+        let mut library = CustomLibrary {
+            types: vec![
+                sample_custom_type("Shelf Unit"),
+                sample_custom_type("Corner Box"),
+            ],
+        };
+
+        assert!(library.rename_type_at_path("Shelf Unit", "", &path).is_err());
+        assert!(library
+            .rename_type_at_path("Shelf Unit", "   \t  ", &path)
+            .is_err());
+        assert!(library
+            .rename_type_at_path("Missing Type", "New Name", &path)
+            .is_err());
+        assert!(library
+            .rename_type_at_path("Shelf Unit", "Corner Box", &path)
+            .is_err());
+        assert!(library
+            .rename_type_at_path("Shelf Unit", "  Corner Box  ", &path)
+            .is_err());
+
+        let names: Vec<_> = library.types.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["Shelf Unit", "Corner Box"]);
+        assert!(
+            !path.exists(),
+            "rejected renames should not write customs.json"
+        );
+    }
+
+    #[test]
+    fn custom_library_rename_type_at_path_same_name_is_clean_noop() {
+        let dir = TestTempDir::new("rename_noop");
+        let occupied_dir = dir.path().join("customs_dir");
+        std::fs::create_dir(&occupied_dir).expect("create occupied dir");
+
+        let mut library = CustomLibrary {
+            types: vec![sample_custom_type("Shelf Unit")],
+        };
+
+        library
+            .rename_type_at_path("Shelf Unit", "Shelf Unit", &occupied_dir)
+            .expect("exact same-name rename is a no-op");
+        library
+            .rename_type_at_path("Shelf Unit", "  Shelf Unit  ", &occupied_dir)
+            .expect("trimmed same-name rename is a no-op");
+        assert_eq!(library.types[0].name, "Shelf Unit");
+    }
+
+    #[test]
+    fn custom_library_rename_type_at_path_rolls_back_on_write_failure() {
+        let dir = TestTempDir::new("rename_rollback");
+        let occupied_dir = dir.path().join("customs_dir");
+        std::fs::create_dir(&occupied_dir).expect("create occupied dir");
+
+        let mut library = CustomLibrary {
+            types: vec![sample_custom_type("Shelf Unit")],
+        };
+
+        let err = library
+            .rename_type_at_path("Shelf Unit", "Renamed Shelf", &occupied_dir)
+            .expect_err("writing to directory must fail");
+        assert!(err.contains("Could not save"));
+        assert_eq!(library.types[0].name, "Shelf Unit");
+        assert_no_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn component_plan_undo_redo_restores_boards_selection_and_mesh_dirty() {
+        let mut plan = ComponentPlan {
+            mesh_dirty: false,
+            ..Default::default()
+        };
+        assert!(!plan.can_undo());
+        assert!(!plan.can_redo());
+        assert!(!plan.undo());
+        assert!(!plan.redo());
+        assert!(!plan.mesh_dirty);
+
+        // Edit 1: add a board and select index 0.
+        plan.record_undo();
+        let mut board0 = CustomRole::Wall.default_board();
+        board0.x_mm = 100.0;
+        plan.boards.push(board0);
+        plan.selected = Some(0);
+
+        // Edit 2: move board0 and add board1, selecting index 1.
+        plan.record_undo();
+        plan.boards[0].x_mm = 250.0;
+        let mut board1 = CustomRole::Plank.default_board();
+        board1.x_mm = 400.0;
+        plan.boards.push(board1);
+        plan.selected = Some(1);
+        plan.drag.kind = DragKind::Move;
+        plan.ui_field_editing = Some((1, "X"));
+        plan.mesh_dirty = false;
+
+        assert!(plan.can_undo());
+        assert!(!plan.can_redo());
+
+        // Undo Edit 2.
+        assert!(plan.undo());
+        assert_eq!(plan.boards.len(), 1);
+        assert_eq!(plan.boards[0].x_mm, 100.0);
+        assert_eq!(plan.selected, Some(0));
+        assert!(plan.mesh_dirty);
+        assert_eq!(plan.drag.kind, DragKind::Idle);
+        assert_eq!(plan.ui_field_editing, None);
+        assert!(plan.can_undo());
+        assert!(plan.can_redo());
+
+        // Undo Edit 1.
+        plan.mesh_dirty = false;
+        assert!(plan.undo());
+        assert!(plan.boards.is_empty());
+        assert_eq!(plan.selected, None);
+        assert!(plan.mesh_dirty);
+        assert!(!plan.can_undo());
+        assert!(plan.can_redo());
+
+        // Redo Edit 1.
+        plan.mesh_dirty = false;
+        assert!(plan.redo());
+        assert_eq!(plan.boards.len(), 1);
+        assert_eq!(plan.boards[0].x_mm, 100.0);
+        assert_eq!(plan.selected, Some(0));
+        assert!(plan.mesh_dirty);
+
+        // Redo Edit 2.
+        plan.mesh_dirty = false;
+        assert!(plan.redo());
+        assert_eq!(plan.boards.len(), 2);
+        assert_eq!(plan.boards[0].x_mm, 250.0);
+        assert_eq!(plan.boards[1].x_mm, 400.0);
+        assert_eq!(plan.selected, Some(1));
+        assert!(plan.mesh_dirty);
+        assert!(!plan.can_redo());
+    }
+
+    #[test]
+    fn component_plan_undo_history_is_bounded_at_plan_history_limit() {
+        let mut plan = ComponentPlan::default();
+        let mut board = CustomRole::Wall.default_board();
+        board.x_mm = 0.0;
+        plan.boards.push(board);
+        plan.selected = Some(0);
+
+        let total_edits = PLAN_HISTORY_LIMIT + 5;
+        for step in 1..=total_edits {
+            plan.record_undo();
+            plan.boards[0].x_mm = step as f32 * 10.0;
+        }
+
+        let mut undo_count = 0;
+        while plan.undo() {
+            undo_count += 1;
+        }
+        assert_eq!(undo_count, PLAN_HISTORY_LIMIT);
+        // Oldest 5 snapshots (0..=4) were evicted; earliest reachable state is step 5.
+        assert_eq!(plan.boards[0].x_mm, 50.0);
+        assert!(!plan.can_undo());
+        assert!(plan.can_redo());
+
+        let mut redo_count = 0;
+        while plan.redo() {
+            redo_count += 1;
+        }
+        assert_eq!(redo_count, PLAN_HISTORY_LIMIT);
+        assert_eq!(plan.boards[0].x_mm, total_edits as f32 * 10.0);
+        assert!(!plan.can_redo());
+    }
+
+    #[test]
+    fn component_plan_new_edit_clears_redo_stack() {
+        let mut plan = ComponentPlan::default();
+        plan.boards.push(CustomRole::Wall.default_board());
+        plan.selected = Some(0);
+
+        plan.record_undo();
+        plan.boards[0].x_mm = 50.0;
+        plan.record_undo();
+        plan.boards[0].x_mm = 100.0;
+
+        assert!(plan.undo());
+        assert_eq!(plan.boards[0].x_mm, 50.0);
+        assert!(plan.can_redo());
+
+        // Recording a fresh edit discards the redo branch.
+        plan.record_undo();
+        plan.boards[0].x_mm = 75.0;
+        assert!(!plan.can_redo());
+        assert!(!plan.redo());
+
+        assert!(plan.undo());
+        assert_eq!(plan.boards[0].x_mm, 50.0);
+    }
+
+    #[test]
+    fn component_plan_new_block_and_load_type_clear_history_and_rename() {
+        let mut plan = ComponentPlan::default();
+        plan.boards.push(CustomRole::Wall.default_board());
+        plan.selected = Some(0);
+        plan.record_undo();
+        plan.boards[0].x_mm = 50.0;
+        plan.record_undo();
+        plan.boards[0].x_mm = 100.0;
+        assert!(plan.undo());
+        plan.begin_rename("Shelf Unit");
+        plan.mesh_dirty = false;
+
+        assert!(plan.can_undo());
+        assert!(plan.can_redo());
+        assert_eq!(plan.rename_target.as_deref(), Some("Shelf Unit"));
+
+        plan.new_block();
+        assert!(plan.boards.is_empty());
+        assert_eq!(plan.selected, None);
+        assert!(plan.mesh_dirty);
+        assert!(!plan.can_undo());
+        assert!(!plan.can_redo());
+        assert_eq!(plan.rename_target, None);
+        assert!(plan.rename_draft.is_empty());
+
+        // Build history and rename state again, then load a saved type.
+        plan.boards.push(CustomRole::Plank.default_board());
+        plan.record_undo();
+        plan.boards[0].x_mm = 60.0;
+        plan.record_undo();
+        plan.boards[0].x_mm = 120.0;
+        assert!(plan.undo());
+        plan.begin_rename("Corner Box");
+        plan.mesh_dirty = false;
+
+        let saved = sample_custom_type("Saved Bench");
+        plan.load_type(&saved);
+        assert_eq!(plan.name, "Saved Bench");
+        assert_eq!(plan.boards, saved.boards);
+        assert_eq!(plan.selected, None);
+        assert!(plan.mesh_dirty);
+        assert!(!plan.can_undo());
+        assert!(!plan.can_redo());
+        assert_eq!(plan.rename_target, None);
+        assert!(plan.rename_draft.is_empty());
+    }
+
+    #[test]
+    fn component_plan_duplicate_board_offsets_selects_and_undoes_cleanly() {
+        let mut plan = ComponentPlan::default();
+        let mut board = CustomRole::Wall.default_board();
+        board.x_mm = 100.0;
+        board.sanitize_and_rest();
+        plan.boards.push(board.clone());
+        plan.selected = Some(0);
+        plan.mesh_dirty = false;
+
+        let copy_index = plan
+            .duplicate_board(0)
+            .expect("duplicate existing board");
+        assert_eq!(copy_index, 1);
+        assert_eq!(plan.boards.len(), 2);
+        assert_eq!(plan.boards[0].x_mm, 100.0);
+        assert_eq!(plan.boards[1].x_mm, 140.0);
+        assert_eq!(plan.boards[1].width_mm, board.width_mm);
+        assert_eq!(plan.boards[1].height_mm, board.height_mm);
+        assert_eq!(plan.selected, Some(1));
+        assert!(plan.mesh_dirty);
+        assert!(plan.can_undo());
+
+        assert!(plan.undo());
+        assert_eq!(plan.boards.len(), 1);
+        assert_eq!(plan.boards[0].x_mm, 100.0);
+        assert_eq!(plan.selected, Some(0));
+
+        assert!(plan.redo());
+        assert_eq!(plan.boards.len(), 2);
+        assert_eq!(plan.boards[1].x_mm, 140.0);
+        assert_eq!(plan.selected, Some(1));
+    }
+
+    #[test]
+    fn component_plan_duplicate_board_clamps_near_bounds_and_handles_out_of_bounds() {
+        let mut plan = ComponentPlan::default();
+        let mut edge_board = CustomRole::Wall.default_board();
+        edge_board.x_mm = 9980.0;
+        edge_board.y_mm = -50.0;
+        plan.boards.push(edge_board);
+        plan.selected = Some(0);
+        plan.mesh_dirty = false;
+
+        // Out-of-bounds index returns None without recording undo or marking mesh dirty.
+        assert_eq!(plan.duplicate_board(5), None);
+        assert_eq!(plan.boards.len(), 1);
+        assert_eq!(plan.selected, Some(0));
+        assert!(!plan.can_undo());
+        assert!(!plan.mesh_dirty);
+
+        // Duplicating near +10000 mm clamps X to 10000 mm and rests the copy on the floor.
+        let copy_index = plan
+            .duplicate_board(0)
+            .expect("duplicate edge board");
+        assert_eq!(copy_index, 1);
+        assert_eq!(plan.boards[1].x_mm, *CustomBoard::POSITION_RANGE_MM.end());
+        assert!(plan.boards[1].y_mm >= plan.boards[1].world_half_mm().y - 1e-3);
+        assert_eq!(plan.selected, Some(1));
+        assert!(plan.mesh_dirty);
     }
 }

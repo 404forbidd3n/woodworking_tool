@@ -342,6 +342,9 @@ fn begin_drag(
         return;
     };
     if let Some(index) = pick_board(origin, direction, &plan.boards) {
+        if plan.selected != Some(index) {
+            plan.ui_field_editing = None;
+        }
         plan.selected = Some(index);
         let board = &plan.boards[index];
         plan.drag.kind = DragKind::Move;
@@ -403,13 +406,26 @@ fn apply_drag(
                     next_z = snap_to_step(start.z + m_to_mm(moved.z), SNAP_MM);
                 }
             }
-            if let Some(board) = plan.boards.get_mut(index) {
-                if !shift {
-                    board.x_mm = next_x;
-                    board.z_mm = next_z;
+            let next_y = snap_to_step(start.y + lift, SNAP_MM).max(floor);
+            let moved = plan.boards.get(index).is_some_and(|board| {
+                let x_changed = !shift && (board.x_mm - next_x).abs() > f32::EPSILON;
+                let z_changed = !shift && (board.z_mm - next_z).abs() > f32::EPSILON;
+                let y_changed = (board.y_mm - next_y).abs() > f32::EPSILON;
+                x_changed || y_changed || z_changed
+            });
+            if moved {
+                if !plan.drag.undo_recorded {
+                    plan.record_undo();
+                    plan.drag.undo_recorded = true;
                 }
-                board.y_mm = snap_to_step(start.y + lift, SNAP_MM).max(floor);
-                plan.mesh_dirty = true;
+                if let Some(board) = plan.boards.get_mut(index) {
+                    if !shift {
+                        board.x_mm = next_x;
+                        board.z_mm = next_z;
+                    }
+                    board.y_mm = next_y;
+                    plan.mesh_dirty = true;
+                }
             }
         }
         DragKind::Idle => {}
@@ -462,8 +478,9 @@ fn board_transform(board: &CustomBoard) -> Transform {
     }
 }
 
-/// Arrow keys and R, matching the room: left and right move sideways, up is
-/// toward the back wall, and Page Up / Page Down change height. R adds 90° of yaw.
+/// Arrow keys, R, and D, matching the room: left and right move sideways, up
+/// is toward the back wall, Page Up / Page Down change height, R adds 90° of
+/// yaw, and D duplicates the selected board.
 pub fn nudge_selection(
     mut plan: ResMut<ComponentPlan>,
     windows: Query<&Window, With<ComponentPlannerWindow>>,
@@ -500,6 +517,7 @@ pub fn nudge_selection(
         return;
     }
     let control = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let command = keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight);
     if plan.selected.is_none() || control {
         if pan_builder(&mut plan.orbit, &keys) || plan.selected.is_none() {
             return;
@@ -508,44 +526,54 @@ pub fn nudge_selection(
     let Some(index) = plan.selected.filter(|index| *index < plan.boards.len()) else {
         return;
     };
+    if !control && !command && keys.just_pressed(KeyCode::KeyD) {
+        plan.duplicate_board(index);
+        return;
+    }
     let step = if editor.snap_enabled {
         editor.snap_mm.max(1.0)
     } else {
         SNAP_MM
     };
-    let board = &mut plan.boards[index];
-    let mut changed = false;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    let mut dz = 0.0;
+    let mut rotate = false;
     if keys.just_pressed(KeyCode::ArrowLeft) {
-        board.x_mm -= step;
-        changed = true;
+        dx -= step;
     }
     if keys.just_pressed(KeyCode::ArrowRight) {
-        board.x_mm += step;
-        changed = true;
+        dx += step;
     }
     if keys.just_pressed(KeyCode::ArrowUp) {
-        board.z_mm -= step;
-        changed = true;
+        dz -= step;
     }
     if keys.just_pressed(KeyCode::ArrowDown) {
-        board.z_mm += step;
-        changed = true;
+        dz += step;
     }
     if keys.just_pressed(KeyCode::PageUp) {
-        board.y_mm += step;
-        changed = true;
+        dy += step;
     }
     if keys.just_pressed(KeyCode::PageDown) {
-        board.y_mm -= step;
-        changed = true;
+        dy -= step;
     }
-    if keys.just_pressed(KeyCode::KeyR) {
-        board.yaw_deg = wrap_degrees(board.yaw_deg + 90.0);
-        changed = true;
+    if !control && !command && keys.just_pressed(KeyCode::KeyR) {
+        rotate = true;
     }
-    if changed {
-        board.rest_on_floor();
-        plan.mesh_dirty = true;
+    if dx != 0.0 || dy != 0.0 || dz != 0.0 || rotate {
+        let mut next = plan.boards[index].clone();
+        next.x_mm += dx;
+        next.y_mm += dy;
+        next.z_mm += dz;
+        if rotate {
+            next.yaw_deg = wrap_degrees(next.yaw_deg + 90.0);
+        }
+        next.sanitize_and_rest();
+        if next != plan.boards[index] {
+            plan.record_undo();
+            plan.boards[index] = next;
+            plan.mesh_dirty = true;
+        }
     }
 }
 
