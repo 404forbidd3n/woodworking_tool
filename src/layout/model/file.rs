@@ -10,7 +10,11 @@
 //! - 2: added the cut list
 //! - 3: added floor/wall placement and legs (current)
 
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -211,16 +215,70 @@ pub fn read_project(path: &str) -> Result<ProjectFile, ReadError> {
     Ok(file)
 }
 
+/// Write `contents` to `path` atomically by writing and syncing a unique
+/// sibling temporary file and renaming it over `path`. Creates parent
+/// directories if needed and removes the temporary file on error.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path has no file name: {}", path.display()),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+
+    let pid = std::process::id();
+    let (mut temp_file, temp_path) = {
+        let mut attempt = 0u32;
+        loop {
+            let counter = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let mut temp_name = OsString::from(".");
+            temp_name.push(file_name);
+            temp_name.push(format!(".{pid}.{counter}.tmp"));
+            let candidate = parent.join(temp_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (file, candidate),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+
+    let result = (|| -> std::io::Result<()> {
+        temp_file.write_all(contents)?;
+        temp_file.sync_all()?;
+        drop(temp_file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Write a project as pretty JSON, creating the folder if needed.
 pub fn write_project(path: &Path, file: &ProjectFile) -> Result<(), String> {
     let text = serde_json::to_string_pretty(file).map_err(|error| error.to_string())?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-        }
-    }
-    std::fs::write(path, text)
+    write_atomic(path, text.as_bytes())
         .map_err(|error| format!("Could not write {}: {error}", path.display()))
 }
 

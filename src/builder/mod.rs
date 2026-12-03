@@ -7,6 +7,8 @@
 mod scene;
 mod ui;
 
+use std::path::{Path, PathBuf};
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::RenderTarget;
 use bevy::ecs::schedule::ScheduleLabel;
@@ -15,7 +17,7 @@ use bevy::window::WindowRef;
 use bevy_egui::EguiSchedule;
 use serde::{Deserialize, Serialize};
 
-use crate::layout::model::{project_dir, CustomBoard, CustomType};
+use crate::layout::model::{project_dir, write_atomic, CustomBoard, CustomType};
 
 pub use scene::{
     configure_gizmos, draw_stage, nudge_selection, pointer, sync_preview, BuilderGizmos,
@@ -407,11 +409,16 @@ impl CustomLibrary {
 
     /// Write the whole library to `customs.json`.
     fn write(&self) -> std::io::Result<()> {
+        self.write_to_path(&customs_path())
+    }
+
+    /// Write the whole library to `path` atomically.
+    pub fn write_to_path(&self, path: &Path) -> std::io::Result<()> {
         let file = CustomLibraryFile {
             types: self.types.clone(),
         };
-        let text = serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".into());
-        std::fs::write(customs_path(), text)
+        let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
+        write_atomic(path, text.as_bytes())
     }
 }
 
@@ -422,11 +429,173 @@ struct CustomLibraryFile {
 }
 
 /// `customs.json` in the project folder.
-fn customs_path() -> std::path::PathBuf {
+fn customs_path() -> PathBuf {
     project_dir().join("customs.json")
 }
 
 /// Startup system: load the saved custom types.
 pub fn load_saved(mut library: ResMut<CustomLibrary>) {
     *library = CustomLibrary::load();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::layout::model::CustomRole;
+
+    use super::*;
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("woodworking_builder_{label}_{pid}_{id}"));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn assert_no_tmp_files(dir: &Path) {
+        let stray: Vec<_> = std::fs::read_dir(dir)
+            .expect("read test directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "unexpected leftover .tmp files in {}: {stray:?}",
+            dir.display()
+        );
+    }
+
+    fn sample_custom_type(name: &str) -> CustomType {
+        let mut block = CustomType::empty(name);
+        block.boards.push(CustomRole::Wall.default_board());
+        block.sanitize();
+        block
+    }
+
+    #[test]
+    fn custom_library_write_to_path_creates_parents_writes_valid_json_and_overwrites() {
+        let dir = TestTempDir::new("customs_write");
+        let path = dir.path().join("nested").join("customs.json");
+
+        let mut library = CustomLibrary {
+            types: vec![sample_custom_type("Shelf Unit")],
+        };
+        library
+            .write_to_path(&path)
+            .expect("initial CustomLibrary::write_to_path");
+        assert_no_tmp_files(path.parent().unwrap());
+
+        let text = std::fs::read_to_string(&path).expect("read customs.json");
+        let parsed: CustomLibraryFile =
+            serde_json::from_str(&text).expect("parse written customs.json");
+        assert_eq!(parsed.types.len(), 1);
+        assert_eq!(parsed.types[0].name, "Shelf Unit");
+        assert_eq!(parsed.types[0].boards.len(), 1);
+
+        // Overwrite with an updated library and confirm valid JSON and no stray .tmp files.
+        library.types.push(sample_custom_type("Corner Box"));
+        library
+            .write_to_path(&path)
+            .expect("overwrite CustomLibrary::write_to_path");
+        assert_no_tmp_files(path.parent().unwrap());
+
+        let updated_text = std::fs::read_to_string(&path).expect("read updated customs.json");
+        let updated: CustomLibraryFile =
+            serde_json::from_str(&updated_text).expect("parse updated customs.json");
+        assert_eq!(updated.types.len(), 2);
+        assert_eq!(updated.types[0].name, "Shelf Unit");
+        assert_eq!(updated.types[1].name, "Corner Box");
+    }
+
+    #[test]
+    fn custom_library_write_to_path_cleans_up_and_preserves_existing_on_failure() {
+        let dir = TestTempDir::new("customs_fail");
+        let library = CustomLibrary {
+            types: vec![sample_custom_type("Bench")],
+        };
+
+        // Target is an existing directory: rename fails and temp file is removed.
+        let occupied_dir = dir.path().join("customs_dir");
+        std::fs::create_dir(&occupied_dir).expect("create occupied dir");
+        assert!(library.write_to_path(&occupied_dir).is_err());
+        assert_no_tmp_files(dir.path());
+
+        // Existing valid file is preserved when a subsequent write into a read-only parent fails.
+        let save_dir = dir.path().join("saved");
+        let file_path = save_dir.join("customs.json");
+        library
+            .write_to_path(&file_path)
+            .expect("write initial customs.json");
+        let original_text = std::fs::read_to_string(&file_path).expect("read initial customs.json");
+
+        // Non-directory parent (target beneath existing file) fails without altering the file.
+        assert!(library.write_to_path(&file_path.join("child.json")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file_path).expect("read customs.json after parent error"),
+            original_text
+        );
+        assert_no_tmp_files(&save_dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode<'a>(&'a Path, u32);
+            impl Drop for RestoreMode<'_> {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1));
+                }
+            }
+
+            let original_mode = std::fs::metadata(&save_dir).unwrap().permissions().mode();
+            std::fs::set_permissions(&save_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("make save_dir read-only");
+            let _restore = RestoreMode(&save_dir, original_mode);
+
+            let probe = save_dir.join(".writable_probe");
+            let root_bypass = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .is_ok();
+            if root_bypass {
+                let _ = std::fs::remove_file(&probe);
+            } else {
+                let updated = CustomLibrary {
+                    types: vec![sample_custom_type("Should Not Overwrite")],
+                };
+                assert!(
+                    updated.write_to_path(&file_path).is_err(),
+                    "write into read-only dir must fail"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&file_path).expect("read preserved customs.json"),
+                    original_text
+                );
+                assert_no_tmp_files(&save_dir);
+            }
+        }
+    }
 }

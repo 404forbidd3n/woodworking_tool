@@ -973,3 +973,243 @@ fn custom_board_sanitize_and_rest_keeps_tilted_board_above_floor() {
     elevated.sanitize_and_rest();
     assert_eq!(elevated.y_mm, 850.0);
 }
+
+struct TestTempDir {
+    path: std::path::PathBuf,
+}
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("woodworking_test_{label}_{pid}_{id}"));
+        std::fs::create_dir_all(&path).expect("create test temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn assert_no_tmp_files(dir: &std::path::Path) {
+    let stray: Vec<_> = std::fs::read_dir(dir)
+        .expect("read test directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "unexpected leftover .tmp files in {}: {stray:?}",
+        dir.display()
+    );
+}
+
+#[test]
+fn write_atomic_creates_missing_parents_and_leaves_no_tmp_files() {
+    let dir = TestTempDir::new("atomic_create");
+    let target = dir.path().join("nested").join("deep").join("data.json");
+
+    write_atomic(&target, br#"{"ok": true}"#).expect("write_atomic into missing parents");
+
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read written file"),
+        r#"{"ok": true}"#
+    );
+    assert_no_tmp_files(target.parent().unwrap());
+}
+
+#[test]
+fn write_atomic_overwrites_existing_file_without_leaving_tmp_files() {
+    let dir = TestTempDir::new("atomic_overwrite");
+    let target = dir.path().join("layout.json");
+
+    write_atomic(&target, b"{\"version\":1,\"payload\":\"longer initial content\"}")
+        .expect("initial write");
+    assert_no_tmp_files(dir.path());
+
+    // Overwriting with shorter content must replace the entire file with no trailing bytes.
+    write_atomic(&target, b"{\"version\":2}").expect("overwrite write");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read overwritten file"),
+        "{\"version\":2}"
+    );
+    assert_no_tmp_files(dir.path());
+}
+
+#[test]
+fn write_atomic_cleans_up_temp_file_when_target_is_a_directory() {
+    let dir = TestTempDir::new("atomic_target_dir");
+    let existing_dir = dir.path().join("occupied");
+    std::fs::create_dir(&existing_dir).expect("create target directory");
+    let sentinel = existing_dir.join("keep.txt");
+    std::fs::write(&sentinel, b"still here").expect("write sentinel");
+
+    let result = write_atomic(&existing_dir, b"should fail");
+    assert!(result.is_err(), "renaming onto a directory must fail");
+    assert_no_tmp_files(dir.path());
+    assert!(existing_dir.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).expect("read sentinel"),
+        "still here"
+    );
+}
+
+#[test]
+fn write_atomic_rejects_missing_filename_and_non_directory_parent() {
+    for invalid in [
+        std::path::Path::new(""),
+        std::path::Path::new("/"),
+        std::path::Path::new(".."),
+    ] {
+        let error = write_atomic(invalid, b"data").expect_err("path without filename must fail");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "unexpected error kind for {}",
+            invalid.display()
+        );
+    }
+
+    let dir = TestTempDir::new("atomic_file_parent");
+    let blocker = dir.path().join("regular_file");
+    std::fs::write(&blocker, b"original content").expect("create blocker file");
+
+    let result = write_atomic(&blocker.join("child.json"), b"new content");
+    assert!(result.is_err(), "non-directory parent must fail");
+    assert_eq!(
+        std::fs::read_to_string(&blocker).expect("read blocker"),
+        "original content"
+    );
+    assert_no_tmp_files(dir.path());
+}
+
+#[test]
+fn write_project_round_trips_overwrites_and_preserves_on_failure() {
+    let dir = TestTempDir::new("project_round_trip");
+    let path = dir.path().join("saves").join("kitchen.json");
+
+    let mut project = ProjectFile {
+        version: 3,
+        snap_enabled: true,
+        snap_mm: 25.0,
+        room: RoomFile {
+            width_mm: 4200.0,
+            depth_mm: 3000.0,
+            wall_height_mm: 2400.0,
+            show_walls: true,
+            walls: Some(WallVisibility::legacy(true)),
+            edit_enabled: false,
+            openings: Vec::new(),
+        },
+        pieces: vec![PieceFile {
+            kind: Kind::Drawers { count: 3 },
+            name: "Base Drawers".into(),
+            width_mm: 600.0,
+            height_mm: 720.0,
+            depth_mm: 560.0,
+            x_mm: 300.0,
+            y_mm: 0.0,
+            z_mm: 280.0,
+            turns: 0,
+            placement: Placement::Floor,
+            legs: LegStyle::Plastic100,
+            doors: DoorStyle::Solid,
+            custom: None,
+            finishes: PartFinishes {
+                fronts: vec![Finish::default(); 3],
+                ..PartFinishes::default()
+            },
+        }],
+        cut_list: CutListFile::default(),
+    };
+
+    write_project(&path, &project).expect("initial write_project");
+    assert_no_tmp_files(path.parent().unwrap());
+
+    let loaded = match read_project(path.to_str().unwrap()) {
+        Ok(file) => file,
+        Err(ReadError::Missing) => panic!("written project file was missing"),
+        Err(ReadError::Invalid(message)) => panic!("written project file was invalid: {message}"),
+    };
+    assert_eq!(loaded.version, 3);
+    assert_eq!(loaded.snap_mm, 25.0);
+    assert_eq!(loaded.room, project.room);
+    assert_eq!(loaded.pieces, project.pieces);
+    assert_eq!(loaded.cut_list, project.cut_list);
+
+    // Overwrite the existing file with updated data.
+    project.snap_mm = 10.0;
+    project.pieces[0].name = "Updated Drawers".into();
+    write_project(&path, &project).expect("overwrite write_project");
+    assert_no_tmp_files(path.parent().unwrap());
+
+    let reloaded = match read_project(path.to_str().unwrap()) {
+        Ok(file) => file,
+        Err(ReadError::Missing) => panic!("overwritten project file was missing"),
+        Err(ReadError::Invalid(message)) => {
+            panic!("overwritten project file was invalid: {message}")
+        }
+    };
+    assert_eq!(reloaded.snap_mm, 10.0);
+    assert_eq!(reloaded.pieces[0].name, "Updated Drawers");
+
+    // Failing write onto a directory cleans up its temp file without disturbing saved files.
+    let bad_dir = path.parent().unwrap().join("bad_target");
+    std::fs::create_dir(&bad_dir).expect("create bad target dir");
+    assert!(write_project(&bad_dir, &project).is_err());
+    assert_no_tmp_files(path.parent().unwrap());
+
+    // Preserve existing file contents when writing into a read-only parent directory fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode<'a>(&'a std::path::Path, u32);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ =
+                    std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let saved_before = std::fs::read_to_string(&path).expect("read saved project before");
+        let parent = path.parent().unwrap();
+        let original_mode = std::fs::metadata(parent).unwrap().permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))
+            .expect("make parent read-only");
+        let _restore = RestoreMode(parent, original_mode);
+
+        let probe = parent.join(".writable_probe");
+        let root_bypass = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok();
+        if root_bypass {
+            let _ = std::fs::remove_file(&probe);
+        } else {
+            let mut failed_update = project.clone();
+            failed_update.snap_mm = 99.0;
+            assert!(
+                write_project(&path, &failed_update).is_err(),
+                "write into read-only dir must fail"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read saved project after failed write"),
+                saved_before
+            );
+            assert_no_tmp_files(parent);
+        }
+    }
+}
