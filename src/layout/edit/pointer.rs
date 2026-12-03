@@ -14,6 +14,7 @@
 //! (or up/down with Shift). Orbit and Pan are applied to the camera in
 //! `camera.rs`, which reads the same [`Drag`] resource.
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -24,6 +25,81 @@ use crate::layout::model::{
     pick_bounds, ray_aabb, ray_horizontal_plane, snap_to_step, Editor, Furniture, Room, Selection,
 };
 use crate::layout::view::OrbitCamera;
+
+/// Read-only view of the primary window and egui panel geometry, shared by the
+/// camera and keyboard systems so they ignore input meant for panels.
+#[derive(SystemParam)]
+pub struct ChromeRead<'w, 's> {
+    pub egui: Res<'w, EguiWantsInput>,
+    sidebar: Res<'w, SidebarWidth>,
+    toolbar: Res<'w, ToolbarHeight>,
+    properties: Res<'w, PropertiesUi>,
+    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+}
+
+impl ChromeRead<'_, '_> {
+    pub fn cursor_position(&self) -> Option<Vec2> {
+        self.window
+            .iter()
+            .next()
+            .and_then(|primary| primary.cursor_position())
+    }
+
+    pub fn main_focused(&self) -> bool {
+        self.window
+            .iter()
+            .next()
+            .is_some_and(|primary| primary.focused)
+    }
+
+    pub fn over_chrome(&self) -> bool {
+        over_chrome(&self.window, &self.sidebar, &self.toolbar, &self.properties)
+    }
+}
+
+/// Mouse and keyboard input read by [`pointer`].
+#[derive(SystemParam)]
+pub struct PointerInput<'w> {
+    mouse: Res<'w, ButtonInput<MouseButton>>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    motion: Res<'w, AccumulatedMouseMotion>,
+}
+
+/// Primary window and panel state accessed by [`pointer`].
+#[derive(SystemParam)]
+pub struct PointerChrome<'w, 's> {
+    properties: ResMut<'w, PropertiesUi>,
+    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    egui: Res<'w, EguiWantsInput>,
+    sidebar: Res<'w, SidebarWidth>,
+    toolbar: Res<'w, ToolbarHeight>,
+}
+
+/// Room entities and settings accessed by [`pointer`].
+#[derive(SystemParam)]
+pub struct PointerScene<'w, 's> {
+    pieces: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Furniture,
+            &'static mut Transform,
+            &'static GlobalTransform,
+        ),
+    >,
+    camera: Query<
+        'w,
+        's,
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static OrbitCamera,
+        ),
+    >,
+    editor: Res<'w, Editor>,
+    room: Res<'w, Room>,
+}
 
 // ---------------------------------------------------------------------------
 // Drag state
@@ -78,20 +154,12 @@ impl Drag {
 pub fn pointer(
     mut drag: ResMut<Drag>,
     mut selection: ResMut<Selection>,
-    mut properties: ResMut<PropertiesUi>,
-    mut pieces: Query<(Entity, &Furniture, &mut Transform, &GlobalTransform)>,
-    camera: Query<(&Camera, &GlobalTransform, &OrbitCamera)>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    motion: Res<AccumulatedMouseMotion>,
-    editor: Res<Editor>,
-    room: Res<Room>,
-    egui: Res<EguiWantsInput>,
-    sidebar: Res<SidebarWidth>,
-    toolbar: Res<ToolbarHeight>,
+    mut scene: PointerScene,
+    input: PointerInput,
+    mut chrome: PointerChrome,
 ) {
-    let primary_cursor = window
+    let primary_cursor = chrome
+        .window
         .iter()
         .next()
         .and_then(|primary| primary.cursor_position());
@@ -100,22 +168,22 @@ pub fn pointer(
             drag.reset();
             return;
         };
-        if !mouse.pressed(button) {
+        if !input.mouse.pressed(button) {
             // A click that dismisses the color picker must not also clear the selection.
-            if drag.deselect_if_click && drag.moved_px < 5.0 && !egui.is_popup_open() {
+            if drag.deselect_if_click && drag.moved_px < 5.0 && !chrome.egui.is_popup_open() {
                 selection.clear();
             }
             if button == MouseButton::Right && drag.moved_px < 5.0 {
                 if let Some((entity, position)) = drag.context_candidate {
                     selection.set_only(entity);
-                    properties.context_target = Some(entity);
-                    properties.context_position = position;
+                    chrome.properties.context_target = Some(entity);
+                    chrome.properties.context_position = position;
                 }
             }
             drag.reset();
             return;
         }
-        drag.moved_px += motion.delta.length();
+        drag.moved_px += input.motion.delta.length();
         if let DragMode::Move {
             anchor_start,
             hit_start,
@@ -124,37 +192,41 @@ pub fn pointer(
             starts,
         } = &mut drag.mode
         {
-            let distance = camera
+            let distance = scene
+                .camera
                 .iter()
                 .next()
                 .map(|(_, _, orbit)| orbit.distance)
                 .unwrap_or(6.0);
-            let vertical = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            let vertical =
+                input.keys.pressed(KeyCode::ShiftLeft) || input.keys.pressed(KeyCode::ShiftRight);
             let delta = if vertical {
                 // Screen-up raises the piece. Mouse Y grows downward.
-                *vertical_offset += -motion.delta.y * 0.0022 * distance.max(1.0);
+                *vertical_offset += -input.motion.delta.y * 0.0022 * distance.max(1.0);
                 let minimum_y = starts
                     .iter()
                     .map(|(_, start)| start.y)
                     .fold(f32::MAX, f32::min);
-                let snapped =
-                    snap_to_step(anchor_start.y + *vertical_offset, editor.snap_step_meters());
+                let snapped = snap_to_step(
+                    anchor_start.y + *vertical_offset,
+                    scene.editor.snap_step_meters(),
+                );
                 Vec3::Y * (snapped - anchor_start.y).max(-minimum_y)
-            } else if let Some((origin, direction)) = cursor_ray(&window, &camera) {
+            } else if let Some((origin, direction)) = cursor_ray(&chrome.window, &scene.camera) {
                 let Some(hit) = ray_horizontal_plane(origin, direction, *plane_y) else {
                     return;
                 };
                 let desired = *anchor_start + (hit - *hit_start);
                 Vec3::new(
-                    snap_to_step(desired.x, editor.snap_step_meters()) - anchor_start.x,
+                    snap_to_step(desired.x, scene.editor.snap_step_meters()) - anchor_start.x,
                     0.0,
-                    snap_to_step(desired.z, editor.snap_step_meters()) - anchor_start.z,
+                    snap_to_step(desired.z, scene.editor.snap_step_meters()) - anchor_start.z,
                 )
             } else {
                 return;
             };
             for (entity, start) in starts.iter().copied() {
-                if let Ok((_, _, mut transform, _)) = pieces.get_mut(entity) {
+                if let Ok((_, _, mut transform, _)) = scene.pieces.get_mut(entity) {
                     transform.translation = start + delta;
                 }
             }
@@ -170,23 +242,29 @@ pub fn pointer(
 
     // The stage is only the rectangle beside the panels. A click or drag on
     // the toolbar, sidebar, Properties, or an open popup stays with egui.
-    if over_chrome(&window, &sidebar, &toolbar, &properties) || egui.wants_any_pointer_input() {
+    if over_chrome(
+        &chrome.window,
+        &chrome.sidebar,
+        &chrome.toolbar,
+        &chrome.properties,
+    ) || chrome.egui.wants_any_pointer_input()
+    {
         return;
     }
 
-    let button = if mouse.just_pressed(MouseButton::Left) {
+    let button = if input.mouse.just_pressed(MouseButton::Left) {
         MouseButton::Left
-    } else if mouse.just_pressed(MouseButton::Right) {
+    } else if input.mouse.just_pressed(MouseButton::Right) {
         MouseButton::Right
-    } else if mouse.just_pressed(MouseButton::Middle) {
+    } else if input.mouse.just_pressed(MouseButton::Middle) {
         MouseButton::Middle
     } else {
         return;
     };
 
-    let space = keys.pressed(KeyCode::Space);
-    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let space = input.keys.pressed(KeyCode::Space);
+    let alt = input.keys.pressed(KeyCode::AltLeft) || input.keys.pressed(KeyCode::AltRight);
+    let shift = input.keys.pressed(KeyCode::ShiftLeft) || input.keys.pressed(KeyCode::ShiftRight);
 
     drag.button = Some(button);
     drag.moved_px = 0.0;
@@ -194,9 +272,12 @@ pub fn pointer(
     drag.context_candidate = None;
 
     if button == MouseButton::Right {
-        if let Some((origin, direction)) = cursor_ray(&window, &camera) {
-            if let Some((entity, _)) = pick_piece(origin, direction, &pieces, room.edit_enabled) {
-                let position = window
+        if let Some((origin, direction)) = cursor_ray(&chrome.window, &scene.camera) {
+            if let Some((entity, _)) =
+                pick_piece(origin, direction, &scene.pieces, scene.room.edit_enabled)
+            {
+                let position = chrome
+                    .window
                     .iter()
                     .next()
                     .and_then(|window| window.cursor_position())
@@ -216,15 +297,17 @@ pub fn pointer(
         return;
     }
 
-    let Some((origin, direction)) = cursor_ray(&window, &camera) else {
+    let Some((origin, direction)) = cursor_ray(&chrome.window, &scene.camera) else {
         drag.reset();
         return;
     };
-    if let Some((entity, transform)) = pick_piece(origin, direction, &pieces, room.edit_enabled) {
-        let additive = keys.pressed(KeyCode::ControlLeft)
-            || keys.pressed(KeyCode::ControlRight)
-            || keys.pressed(KeyCode::SuperLeft)
-            || keys.pressed(KeyCode::SuperRight);
+    if let Some((entity, transform)) =
+        pick_piece(origin, direction, &scene.pieces, scene.room.edit_enabled)
+    {
+        let additive = input.keys.pressed(KeyCode::ControlLeft)
+            || input.keys.pressed(KeyCode::ControlRight)
+            || input.keys.pressed(KeyCode::SuperLeft)
+            || input.keys.pressed(KeyCode::SuperRight);
         if additive {
             selection.toggle(entity);
             drag.reset();
@@ -241,10 +324,13 @@ pub fn pointer(
             .entities
             .iter()
             .filter_map(|selected| {
-                pieces
+                scene
+                    .pieces
                     .get(*selected)
                     .ok()
-                    .filter(|(_, furniture, _, _)| room.edit_enabled || !furniture.kind.is_pipe())
+                    .filter(|(_, furniture, _, _)| {
+                        scene.room.edit_enabled || !furniture.kind.is_pipe()
+                    })
                     .map(|(_, _, transform, _)| (*selected, transform.translation))
             })
             .collect();

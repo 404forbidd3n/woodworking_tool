@@ -18,6 +18,7 @@ use bevy_egui::EguiSchedule;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::model::{project_dir, write_atomic, CustomBoard, CustomType};
+use crate::layout::view::{orbit_pan_delta, orbit_pose};
 
 pub use scene::{
     configure_gizmos, draw_stage, nudge_selection, pointer, sync_preview, BuilderGizmos,
@@ -52,25 +53,13 @@ pub struct BuilderPreview;
 /// Entities that make up the open component planner window. All `None`
 /// while the window is closed. `requested` is set by the toolbar button and
 /// consumed by [`open_requested`] on the next frame.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct ComponentWindow {
     window: Option<Entity>,
     camera: Option<Entity>,
     preview: Option<Entity>,
     light: Option<Entity>,
     requested: bool,
-}
-
-impl Default for ComponentWindow {
-    fn default() -> Self {
-        Self {
-            window: None,
-            camera: None,
-            preview: None,
-            light: None,
-            requested: false,
-        }
-    }
 }
 
 /// Ask for the component planner window. It opens on the next `Update`.
@@ -259,27 +248,12 @@ impl Default for BuilderOrbit {
 impl BuilderOrbit {
     /// The camera transform for these angles.
     pub fn pose(self) -> Transform {
-        let pitch = self.pitch.clamp(0.08, 1.45);
-        let horizontal = self.distance * pitch.cos();
-        let eye = self.focus
-            + Vec3::new(
-                horizontal * self.yaw.cos(),
-                self.distance * pitch.sin(),
-                horizontal * self.yaw.sin(),
-            );
-        Transform::from_translation(eye).looking_at(self.focus, Vec3::Y)
+        orbit_pose(self.focus, self.yaw, self.pitch, self.distance)
     }
 
     /// Same screen pan as a right-drag in the room.
     pub fn pan_screen(&mut self, x: f32, y: f32) {
-        if x == 0.0 && y == 0.0 {
-            return;
-        }
-        let pose = self.pose();
-        let right = pose.rotation * Vec3::X;
-        let up = pose.rotation * Vec3::Y;
-        let step = (self.distance * 0.08).clamp(0.05, 2.0);
-        self.focus += right * x * step + up * y * step;
+        self.focus += orbit_pan_delta(self.focus, self.yaw, self.pitch, self.distance, x, y);
     }
 }
 

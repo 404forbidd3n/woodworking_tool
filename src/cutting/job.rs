@@ -304,14 +304,16 @@ mod tests {
 
     #[test]
     fn clearing_doors_keeps_carcass_parts() {
-        let mut job = CutJob::default();
-        job.parts = vec![
-            part(PartRole::Door),
-            part(PartRole::DrawerFront),
-            part(PartRole::Back),
-            part(PartRole::Side),
-            part(PartRole::Shelf),
-        ];
+        let mut job = CutJob {
+            parts: vec![
+                part(PartRole::Door),
+                part(PartRole::DrawerFront),
+                part(PartRole::Back),
+                part(PartRole::Side),
+                part(PartRole::Shelf),
+            ],
+            ..CutJob::default()
+        };
         job.clear_group(CutListGroup::Doors);
         let roles: Vec<_> = job.parts.iter().map(|part| part.role).collect();
         assert_eq!(roles, vec![PartRole::Back, PartRole::Side, PartRole::Shelf]);

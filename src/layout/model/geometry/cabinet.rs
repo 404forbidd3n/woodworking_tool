@@ -194,9 +194,7 @@ pub(super) fn hinged_fronts(size: Vec3, doors: u8, style: DoorStyle) -> Vec<Soli
             index as u8,
         ));
         // A single door gets the pull on the right. A pair gets pulls toward the middle.
-        let pull_x = if doors == 1 {
-            x + band_w * 0.5 - 0.04
-        } else if index == 0 {
+        let pull_x = if doors == 1 || index == 0 {
             x + band_w * 0.5 - 0.04
         } else {
             x - band_w * 0.5 + 0.04

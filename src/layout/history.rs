@@ -4,6 +4,7 @@
 //! room contains only a few dozen lightweight records. Continuous drags are
 //! coalesced while an input is held, so one accidental drag is one undo step.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use super::model::{Editor, Furniture, Room};
@@ -72,6 +73,31 @@ impl History {
         *self = Self::default();
     }
 
+    /// True before the first snapshot has been observed (at startup or after
+    /// [`Self::reset`]).
+    pub fn needs_initial(&self) -> bool {
+        self.last_seen.is_none()
+    }
+
+    /// True while a change is in progress and waiting for input release to
+    /// commit one undo step.
+    pub fn has_pending(&self) -> bool {
+        self.pending_before.is_some()
+    }
+
+    /// Commit any pending undo step once `input_active` becomes `false`.
+    /// Returns `true` if a step was pushed onto the undo stack.
+    pub fn commit_pending_if_idle(&mut self, input_active: bool) -> bool {
+        if input_active {
+            return false;
+        }
+        let Some(before) = self.pending_before.take() else {
+            return false;
+        };
+        push_limited(&mut self.undo, before);
+        true
+    }
+
     /// Record the latest document snapshot. The first observation establishes
     /// the clean baseline; subsequent changes open an undo step that commits
     /// once `input_active` becomes `false`.
@@ -90,11 +116,7 @@ impl History {
             }
             self.last_seen = Some(current);
         }
-        if !input_active {
-            if let Some(before) = self.pending_before.take() {
-                push_limited(&mut self.undo, before);
-            }
-        }
+        self.commit_pending_if_idle(input_active);
     }
 
     /// Step back. `current` goes onto the redo stack, and the returned snapshot
@@ -125,19 +147,58 @@ fn push_limited(stack: &mut Vec<LayoutSnapshot>, snapshot: LayoutSnapshot) {
     stack.push(snapshot);
 }
 
+/// Mouse and keyboard input state read by [`track_history`].
+#[derive(SystemParam)]
+pub struct HistoryInputs<'w> {
+    mouse: Res<'w, ButtonInput<MouseButton>>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+}
+
+impl HistoryInputs<'_> {
+    fn is_active(&self) -> bool {
+        self.mouse.get_pressed().next().is_some() || self.keys.get_pressed().next().is_some()
+    }
+}
+
+/// Filter matching any furniture piece whose data or transform changed this frame.
+type ChangedPiece = (
+    With<Furniture>,
+    Or<(Changed<Furniture>, Changed<Transform>)>,
+);
+
 /// Observe document changes after commands have been applied. Holding a mouse
 /// button or key leaves the transaction open; releasing it commits one step.
+///
+/// Only captures a full room snapshot when initial state is missing or a
+/// tracked resource/component changed, while still committing pending drag
+/// transactions on the frame input is released.
 pub fn track_history(
     mut history: ResMut<History>,
     room: Res<Room>,
     editor: Res<Editor>,
     pieces: Query<(&Furniture, &Transform)>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    changed_pieces: Query<(), ChangedPiece>,
+    mut removed: RemovedComponents<Furniture>,
+    inputs: HistoryInputs,
 ) {
-    let current = project::capture(&room, &editor, &pieces);
-    let input_active = mouse.get_pressed().next().is_some() || keys.get_pressed().next().is_some();
-    history.observe(current, input_active);
+    let any_removed = removed.read().count() > 0;
+    let changed = history.needs_initial()
+        || room.is_changed()
+        || editor.is_changed()
+        || !changed_pieces.is_empty()
+        || any_removed;
+
+    if !changed && !history.has_pending() {
+        return;
+    }
+
+    let input_active = inputs.is_active();
+    if changed {
+        let current = project::capture(&room, &editor, &pieces);
+        history.observe(current, input_active);
+    } else {
+        history.commit_pending_if_idle(input_active);
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +346,168 @@ mod tests {
         assert!(history.is_dirty());
         assert_eq!(history.undo(edited_loaded), Some(loaded));
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn history_needs_initial_and_has_pending_track_lifecycle() {
+        let mut history = History::default();
+        assert!(history.needs_initial());
+        assert!(!history.has_pending());
+
+        let s0 = snapshot(4000.0);
+        let s1 = snapshot(4200.0);
+
+        history.observe(s0, false);
+        assert!(!history.needs_initial());
+        assert!(!history.has_pending());
+
+        history.observe(s1, true);
+        assert!(!history.needs_initial());
+        assert!(history.has_pending());
+        assert!(!history.can_undo());
+
+        history.reset();
+        assert!(history.needs_initial());
+        assert!(!history.has_pending());
+    }
+
+    #[test]
+    fn history_commit_pending_if_idle_commits_once_on_release() {
+        let mut history = History::default();
+        assert!(!history.commit_pending_if_idle(true));
+        assert!(!history.commit_pending_if_idle(false));
+
+        let s0 = snapshot(4000.0);
+        let s1 = snapshot(4300.0);
+
+        history.observe(s0.clone(), false);
+        assert!(!history.commit_pending_if_idle(false));
+
+        // Active input leaves the edit pending without pushing to undo yet.
+        history.observe(s1.clone(), true);
+        assert!(history.has_pending());
+        assert!(!history.can_undo());
+        assert!(!history.commit_pending_if_idle(true));
+        assert!(history.has_pending());
+        assert!(!history.can_undo());
+
+        // Releasing input commits once without calling `observe` again.
+        assert!(history.commit_pending_if_idle(false));
+        assert!(!history.has_pending());
+        assert!(history.can_undo());
+
+        // Calling again when nothing is pending is a no-op.
+        assert!(!history.commit_pending_if_idle(false));
+        assert_eq!(history.undo(s1), Some(s0));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn track_history_commits_on_release_and_tracks_piece_removals() {
+        use crate::layout::model::Kind;
+
+        let mut world = World::new();
+        world.insert_resource(History::default());
+        world.insert_resource(Room::default());
+        world.insert_resource(Editor::default());
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+
+        let piece = world
+            .spawn((
+                Furniture::new(Kind::Drawers { count: 3 }, 600.0, 720.0, 600.0),
+                Transform::from_xyz(1.0, 0.0, 1.0),
+            ))
+            .id();
+        let camera_like = world.spawn(Transform::from_xyz(0.0, 2.0, 5.0)).id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(track_history);
+
+        // Frame 1: captures initial baseline.
+        schedule.run(&mut world);
+        {
+            let history = world.resource::<History>();
+            assert!(!history.needs_initial());
+            assert!(!history.has_pending());
+            assert!(!history.can_undo());
+            assert!(!history.is_dirty());
+        }
+
+        // Frame 2: moving a non-furniture entity (such as the orbit camera)
+        // must not match `ChangedPiece` or trigger a history capture.
+        world.clear_trackers();
+        world
+            .entity_mut(camera_like)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation
+            .x = 3.0;
+        assert!(world
+            .query_filtered::<(), ChangedPiece>()
+            .iter(&world)
+            .next()
+            .is_none());
+        schedule.run(&mut world);
+        {
+            let history = world.resource::<History>();
+            assert!(!history.has_pending());
+            assert!(!history.can_undo());
+            assert!(!history.is_dirty());
+        }
+
+        // Frame 3: dragging a furniture piece while mouse button is held opens
+        // a pending step without committing it yet.
+        world.clear_trackers();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        world
+            .entity_mut(piece)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation
+            .x = 2.0;
+        assert!(world
+            .query_filtered::<(), ChangedPiece>()
+            .iter(&world)
+            .next()
+            .is_some());
+        schedule.run(&mut world);
+        {
+            let history = world.resource::<History>();
+            assert!(history.has_pending());
+            assert!(!history.can_undo());
+            assert!(history.is_dirty());
+        }
+
+        // Frame 4: releasing mouse button with no component changes still
+        // commits the pending drag step.
+        world.clear_trackers();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        schedule.run(&mut world);
+        {
+            let history = world.resource::<History>();
+            assert!(!history.has_pending());
+            assert!(history.can_undo());
+            assert!(history.is_dirty());
+        }
+
+        // Frame 5: despawning the piece triggers RemovedComponents<Furniture>
+        // and records a new undo step.
+        world.clear_trackers();
+        world.despawn(piece);
+        schedule.run(&mut world);
+        let mut history = world.resource_mut::<History>();
+        let empty = LayoutSnapshot {
+            room: snapshot(4000.0).room,
+            pieces: Vec::new(),
+            snap_enabled: true,
+            snap_mm: 50.0,
+        };
+        let undone_delete = history.undo(empty).expect("undo piece deletion");
+        assert_eq!(undone_delete.pieces.len(), 1);
     }
 }

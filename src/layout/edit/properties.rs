@@ -259,9 +259,6 @@ fn draw_properties(
             delete = true;
         }
     });
-    // The mutable piece borrow has to end before spawn or despawn.
-    drop(furniture);
-    drop(transform);
     if let Some((copy, placed)) = duplicate {
         selection.set_only(commands.spawn((copy, placed)).id());
     }
@@ -609,10 +606,10 @@ fn materials_section(ui: &mut egui::Ui, furniture: &mut Furniture, materials_det
         {
             furniture.dirty = true;
         }
-        if furniture.kind.is_appliance() {
-            if appliance_finish_row(ui, &mut furniture.finishes.appliance) {
-                furniture.dirty = true;
-            }
+        if furniture.kind.is_appliance()
+            && appliance_finish_row(ui, &mut furniture.finishes.appliance)
+        {
+            furniture.dirty = true;
         }
     });
 }

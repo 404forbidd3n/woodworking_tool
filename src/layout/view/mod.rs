@@ -34,7 +34,7 @@ use crate::layout::model::{
     example_layout, read_project, resolve_layout_path, Editor, ReadError, Room, RoomRoot,
 };
 
-pub use camera::OrbitCamera;
+pub use camera::{orbit_pan_delta, orbit_pose, OrbitCamera, ORBIT_MAX_PITCH, ORBIT_MIN_PITCH};
 pub(crate) use convert::{apply_saved_room, placement_from_file};
 pub use convert::{piece_file, saved_room};
 pub use guides::draw_guides;

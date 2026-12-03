@@ -5,6 +5,7 @@
 //! [`finish_native_dialog`] system checks every frame whether the user has
 //! picked a file and then saves or loads it.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
@@ -85,48 +86,52 @@ fn write_current(
     write_project(path, &file)
 }
 
+/// Room and document state accessed when applying a completed native file dialog.
+#[derive(SystemParam)]
+pub struct DialogScene<'w, 's> {
+    commands: Commands<'w, 's>,
+    pieces: Query<'w, 's, (Entity, &'static mut Furniture, &'static mut Transform)>,
+    room: ResMut<'w, Room>,
+    editor: ResMut<'w, Editor>,
+    selection: ResMut<'w, Selection>,
+    camera: Query<'w, 's, &'static mut OrbitCamera>,
+    cut_job: ResMut<'w, CutJob>,
+    history: ResMut<'w, History>,
+}
+
 /// Replace the room with the file at `path`, and frame the camera on it.
 /// Returns `true` when loaded; a missing or broken file leaves the room alone
 /// and says why.
-fn load_layout(
-    path: &std::path::Path,
-    commands: &mut Commands,
-    pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
-    room: &mut Room,
-    editor: &mut Editor,
-    selection: &mut Selection,
-    camera: &mut Query<&mut OrbitCamera>,
-    cut_job: &mut CutJob,
-) -> bool {
+fn load_layout(path: &std::path::Path, scene: &mut DialogScene) -> bool {
     let path_str = path.display().to_string();
     let resolved = resolve_layout_path(&path_str);
-    let existing: Vec<Entity> = pieces.iter().map(|(entity, _, _)| entity).collect();
+    let existing: Vec<Entity> = scene.pieces.iter().map(|(entity, _, _)| entity).collect();
     match read_project(&resolved.to_string_lossy()) {
         Ok(file) => {
             let file = file.sanitized();
-            *cut_job = CutJob::from_file(&file.cut_list);
+            *scene.cut_job = CutJob::from_file(&file.cut_list);
             project::restore(
                 project::from_project(&file),
-                commands,
-                room,
-                editor,
-                selection,
+                &mut scene.commands,
+                &mut scene.room,
+                &mut scene.editor,
+                &mut scene.selection,
                 &existing,
             );
-            if let Ok(mut orbit) = camera.single_mut() {
-                orbit.frame_room(room);
+            if let Ok(mut orbit) = scene.camera.single_mut() {
+                orbit.frame_room(&scene.room);
             }
-            editor.path = path_str;
-            editor.cancel_pending_action();
-            editor.status = "Loaded".into();
+            scene.editor.path = path_str;
+            scene.editor.cancel_pending_action();
+            scene.editor.status = "Loaded".into();
             true
         }
         Err(ReadError::Missing) => {
-            editor.status = format!("No file named {}", layout_label(&path_str));
+            scene.editor.status = format!("No file named {}", layout_label(&path_str));
             false
         }
         Err(ReadError::Invalid(message)) => {
-            editor.status = message;
+            scene.editor.status = message;
             false
         }
     }
@@ -153,14 +158,7 @@ pub(super) fn begin_dialog(
 pub fn finish_native_dialog(
     mut dialogs: NonSendMut<NativeDialog>,
     mut redraws: MessageWriter<RequestRedraw>,
-    mut commands: Commands,
-    pieces: Query<(Entity, &mut Furniture, &mut Transform)>,
-    mut room: ResMut<Room>,
-    mut editor: ResMut<Editor>,
-    mut selection: ResMut<Selection>,
-    mut camera: Query<&mut OrbitCamera>,
-    mut cut_job: ResMut<CutJob>,
-    mut history: ResMut<History>,
+    mut scene: DialogScene,
 ) {
     if dialogs.is_open() {
         redraws.write(RequestRedraw);
@@ -169,26 +167,24 @@ pub fn finish_native_dialog(
         return;
     };
     let Some(path) = path else {
-        editor.status = "Cancelled".into();
+        scene.editor.status = "Cancelled".into();
         return;
     };
     match request {
         DialogRequest::Save => {
             let target = path.display().to_string();
-            save_layout_at(&target, &mut editor, &room, &pieces, &cut_job, &mut history);
+            save_layout_at(
+                &target,
+                &mut scene.editor,
+                &scene.room,
+                &scene.pieces,
+                &scene.cut_job,
+                &mut scene.history,
+            );
         }
         DialogRequest::Open => {
-            if load_layout(
-                &path,
-                &mut commands,
-                &pieces,
-                &mut room,
-                &mut editor,
-                &mut selection,
-                &mut camera,
-                &mut cut_job,
-            ) {
-                history.reset();
+            if load_layout(&path, &mut scene) {
+                scene.history.reset();
             }
         }
     }

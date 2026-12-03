@@ -342,9 +342,10 @@ fn stage_one_json_loads_with_stage_two_defaults() {
 
 #[test]
 fn finish_and_selection_helpers_round_trip() {
-    let mut finish = Finish::default();
-    finish.preset = FinishPreset::Custom;
-    finish.color = [12, 34, 56];
+    let finish = Finish {
+        preset: FinishPreset::Custom,
+        color: [12, 34, 56],
+    };
     let encoded = serde_json::to_string(&finish).unwrap();
     let decoded: Finish = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.rgb(), [12, 34, 56]);

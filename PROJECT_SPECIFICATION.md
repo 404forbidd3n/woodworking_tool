@@ -38,9 +38,12 @@ The main window opens fullscreen on the primary monitor.
 
 ### 3.1 Top toolbar
 
-The toolbar displays the active project filename and provides:
+The toolbar displays the active project filename (appending `*` when there are
+unsaved edits) and provides:
 
-- **Load** — select a JSON project through the native operating-system dialog;
+- **Load** — select a JSON project through the native operating-system dialog
+  (prompts for confirmation when the current room has unsaved changes, as do
+  **Clear** and **Example kitchen**);
 - **Save** — overwrite the active project;
 - **Save As** — select a new JSON filename and location;
 - **Cut planner** and **Component planner** — two large buttons centered on the
@@ -393,12 +396,15 @@ writes there when no name has been entered. If that file is missing, the
 example kitchen is shown instead.
 
 Slabs are measured by their thickness, so a worktop, tabletop, or induction
-hob can be as thin as 4 mm. Other pieces keep a 50 mm minimum height. Loading
-a file applies the same minimum.
+hob can be as thin as 4 mm. Utility pipes keep their own diameter (8–200 mm)
+and length (50–10000 mm) bounds on load. Other pieces keep a 50 mm minimum
+height. Loading a file applies the same bounds.
 
 Relative paths resolve inside the project directory. Native dialogs may select
 files elsewhere. Load and Save As open those dialogs without stopping the
-window. Save As appends `.json` when no extension is supplied.
+window. Save As appends `.json` when no extension is supplied. Project files
+and `customs.json` are written atomically via a temporary file and rename so a
+failed write never corrupts an existing file.
 
 Project files are personal work, not source code. `.gitignore` excludes every
 `*.json` file, so saved projects stay on the local machine and are never
@@ -440,7 +446,8 @@ The list is split into three tabs:
 
 Each row shows the tag, the quantity and name, and the size in millimetres. A row can be removed on its own. **Clear doors**, **Clear backs**, or **Clear parts** drops only the open tab. **Clear list** drops all three. A back can be added by hand with kind Back, or removed on its own, the same way as a door. Importing the room still adds every cut piece from the cabinets into the matching tab. Estimate packs whatever is still in any tab, so clearing Doors and Backs leaves only the carcass on the sheet.
 
-Parts can be entered manually or imported from furniture in the room.
+Parts can be entered manually or imported from furniture in the room, using
+the Cut planner's supplied board thickness for cabinet panel dimensions.
 Appliances, pipes, and adjustable cabinet legs are excluded from sheet stock.
 A corner cabinet contributes an approximate list: sides, top, bottom, back,
 two doors, and, for the shelf style, two shelves. A jolly + drawer cabinet
@@ -468,7 +475,9 @@ followed by crosscuts. It:
 - shows board count and estimated offcut percentage.
 
 One board is drawn at a time and fills the canvas beside the parts list.
-**Previous** and **Next** step through extra sheets. The drawn sheet stays a
+**Previous** and **Next** step through extra sheets. Each estimate snapshots
+its part labels and sizes so subsequent edits to the parts list keep the
+displayed diagram intact until re-estimated. The drawn sheet stays a
 light board with a dark outline so the cuts stay readable on the dark planner.
 Board dimensions are labelled in millimetres, and parts use distinct colours
 with names and dimensions. The parts list has a maximum width, so it cannot
@@ -490,9 +499,17 @@ toolbar. It builds a furniture type from loose boards in 3D.
   space, middle-drag, or Alt-drag to look around; right-drag, Shift+middle-drag,
   or Space+left-drag to pan; scroll to zoom. With nothing selected, or while
   Ctrl is held, the arrow keys pan the camera too.
-- Each part is listed under **In this block** with its own **Delete**. Delete
-  or Backspace also removes the selected part, including when the pointer is
-  over the sidebar, as long as a text field does not have the keyboard.
+- Each part is listed under **In this block** with its own **Delete**. A
+  selected board can also be duplicated with **Duplicate** or **D**, and
+  removed with Delete or Backspace (including when the pointer is over the
+  sidebar, as long as a text field does not have the keyboard).
+- Component edits keep a bounded undo/redo stack (**Undo** / **Redo**,
+  `Cmd/Ctrl+Z`, `Shift+Cmd/Ctrl+Z` or `Cmd/Ctrl+Y`), and board and hole
+  dimensions are clamped to valid bounds.
+- Unsaved block changes display a `*` indicator and prompt for confirmation
+  before **New block** or loading another saved type.
+- Saved types in the library can be loaded for editing, renamed inline, or
+  deleted from `customs.json`.
 - A part can be a box, an isosceles triangle, or a right triangle. **Triangle
   wall** and **Right triangle** add a gable on the back of the block. The
   triangle is a prism: its width is the base and its height is the peak. A
@@ -538,33 +555,46 @@ Joining boards into a manufactured carcass is still to be decided.
 ## 12. Code organization
 
 - `src/main.rs` — application resources, plugins, and schedules.
-- `src/layout/model.rs` — domain data, furniture geometry, serialization, and
-  compatibility.
-- `src/layout/view.rs` — 3D camera, room/furniture rendering, and guides.
-- `src/layout/edit.rs` — input, toolbar, sidebar, Properties, and editor
-  actions.
-- `src/layout/history.rs` — bounded layout undo/redo.
+- `src/layout/mod.rs` — room-planner module root.
+- `src/layout/model/` — pure domain data, geometry (`geometry/`), picking,
+  serialization, migration, and unit tests (`custom.rs`, `editor.rs`,
+  `example.rs`, `file.rs`, `finish.rs`, `furniture.rs`, `kind.rs`,
+  `picking.rs`, `room.rs`, `units.rs`, `tests.rs`).
+- `src/layout/view/` — 3D orbit camera and shared orbit math (`camera.rs`),
+  room/furniture mesh syncing (`meshes.rs`), walls (`walls.rs`), materials
+  (`materials.rs`), guides (`guides.rs`), and live-to-file conversion
+  (`convert.rs`).
+- `src/layout/edit/` — input (`pointer.rs`, `camera.rs`, `keyboard.rs`),
+  toolbar (`toolbar.rs`), sidebar (`sidebar.rs`), Properties (`properties.rs`),
+  catalog buttons (`library.rs`), swatch pickers (`materials.rs`), shared
+  widgets (`widgets.rs`), spawning (`spawn.rs`), and file/history actions
+  (`files.rs`).
+- `src/layout/history.rs` — change-gated bounded layout undo/redo and
+  unsaved-change tracking.
 - `src/layout/dimensions.rs` — projected cabinet width and optional room
   measurement annotations.
-- `src/layout/project.rs` — native project file selection.
+- `src/layout/project.rs` — layout snapshots and native project file dialogs.
 - `src/cutting/job.rs` — supplied board and part-list state.
 - `src/cutting/pack.rs` — packing and board estimation.
 - `src/cutting/from_room.rs` — cabinet-to-cut-part conversion.
 - `src/cutting/ui.rs` — cut-planner interface and canvas.
 - `src/cutting/mod.rs` — second-window lifecycle and Egui schedule.
-- `src/builder/mod.rs` — component-planner window, saved custom types.
-- `src/builder/scene.rs` — 3D boards, orbit, and dragging.
-- `src/builder/ui.rs` — the board list and save controls.
+- `src/builder/mod.rs` — component-planner window, plan undo/redo, unsaved-change
+  tracking, and saved custom types.
+- `src/builder/scene.rs` — 3D boards, orbit, dragging, and keyboard nudging.
+- `src/builder/ui.rs` — board list, properties, rename/delete, and save controls.
 - `src/theme.rs` — shared visual styling.
 
-The domain model does not depend on the cutting module. Conversion between
-saved cut-list data and planner runtime state stays inside `cutting`.
+The domain model does not depend on the cutting module or on UI/rendering.
+Conversion between saved cut-list data and planner runtime state stays inside
+`cutting`.
 
 ## 13. Acceptance criteria
 
 A release is acceptable when:
 
-- the project builds without compiler warnings;
+- the project builds without compiler or clippy warnings
+  (`cargo clippy --all-targets -- -D warnings`);
 - all unit tests pass;
 - v1, v2, and v3 projects load safely;
 - the main window opens fullscreen on the primary monitor, and the cut planner

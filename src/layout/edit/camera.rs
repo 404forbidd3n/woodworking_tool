@@ -6,12 +6,9 @@
 
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
-use bevy_egui::input::EguiWantsInput;
 
-use super::pointer::{over_chrome, Drag, DragMode};
-use super::{PropertiesUi, SidebarWidth, ToolbarHeight};
-use crate::layout::view::OrbitCamera;
+use super::pointer::{ChromeRead, Drag, DragMode};
+use crate::layout::view::{OrbitCamera, ORBIT_MAX_PITCH, ORBIT_MIN_PITCH};
 
 /// Draw the room only in the area that is not covered by the toolbar or panels.
 pub fn orbit_camera(
@@ -19,23 +16,15 @@ pub fn orbit_camera(
     drag: Res<Drag>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
-    sidebar: Res<SidebarWidth>,
-    toolbar: Res<ToolbarHeight>,
-    properties: Res<PropertiesUi>,
-    egui: Res<EguiWantsInput>,
-    window: Query<&Window, With<PrimaryWindow>>,
+    chrome: ChromeRead,
 ) {
     let Ok((mut transform, mut orbit)) = camera.single_mut() else {
         return;
     };
 
-    let cursor_here = window
-        .iter()
-        .next()
-        .and_then(|primary| primary.cursor_position());
-    if cursor_here.is_some()
-        && !over_chrome(&window, &sidebar, &toolbar, &properties)
-        && !egui.wants_any_pointer_input()
+    if chrome.cursor_position().is_some()
+        && !chrome.over_chrome()
+        && !chrome.egui.wants_any_pointer_input()
     {
         let lines = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta.y,
@@ -50,7 +39,8 @@ pub fn orbit_camera(
     match &drag.mode {
         DragMode::Orbit => {
             orbit.yaw -= motion.delta.x * 0.005;
-            orbit.pitch = (orbit.pitch - motion.delta.y * 0.005).clamp(0.08, 1.45);
+            orbit.pitch =
+                (orbit.pitch - motion.delta.y * 0.005).clamp(ORBIT_MIN_PITCH, ORBIT_MAX_PITCH);
         }
         DragMode::Pan => {
             // Grab the room: the point under the cursor follows the cursor.
@@ -84,12 +74,5 @@ pub(super) fn pan_camera(orbit: &mut OrbitCamera, keys: &ButtonInput<KeyCode>) {
     if keys.just_pressed(KeyCode::ArrowDown) {
         y -= 1.0;
     }
-    if x == 0.0 && y == 0.0 {
-        return;
-    }
-    let pose = orbit.pose();
-    let right = pose.rotation * Vec3::X;
-    let up = pose.rotation * Vec3::Y;
-    let step = (orbit.distance * 0.08).clamp(0.05, 2.0);
-    orbit.focus += right * x * step + up * y * step;
+    orbit.pan_screen(x, y);
 }

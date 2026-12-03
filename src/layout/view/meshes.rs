@@ -5,11 +5,22 @@
 //! and rebuilt from `model::solids`. Rebuilding is cheap because everything
 //! is a handful of boxes.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use super::materials::{surface_material, MaterialCache, Palette};
 use super::walls::room_solids;
 use crate::layout::model::{Furniture, Room, RoomRoot, Solid, Surface};
+
+/// Rendering assets needed to build child meshes and resolve surface materials.
+#[derive(SystemParam)]
+pub struct MeshAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+    material_cache: ResMut<'w, MaterialCache>,
+    palette: Res<'w, Palette>,
+}
 
 /// One child mesh, ready to spawn.
 struct Built {
@@ -22,11 +33,7 @@ struct Built {
 /// rebuilding a cabinet is cheap and keeps the draw code obvious.
 pub fn sync_meshes(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    mut material_cache: ResMut<MaterialCache>,
-    palette: Res<Palette>,
+    mut assets: MeshAssets,
     mut room: ResMut<Room>,
     mut pieces: Query<(Entity, &mut Furniture)>,
     roots: Query<Entity, With<RoomRoot>>,
@@ -35,44 +42,24 @@ pub fn sync_meshes(
         room.dirty = false;
         if let Some(root) = roots.iter().next() {
             let parts = room_solids(&room);
-            replace_children(
-                &mut commands,
-                &mut meshes,
-                &mut materials,
-                &mut images,
-                &mut material_cache,
-                &palette,
-                root,
-                parts,
-                None,
-            );
+            replace_children(&mut commands, &mut assets, root, parts, None);
         }
     }
 
-    let pending: Vec<(Entity, Furniture)> = pieces
-        .iter()
-        .filter(|(_, furniture)| furniture.dirty)
-        .map(|(entity, furniture)| (entity, furniture.clone()))
-        .collect();
-
-    for (_, mut furniture) in &mut pieces {
-        furniture.dirty = false;
+    // Only mutate `Furniture` when `dirty` is actually set so untouched pieces
+    // are not marked `Changed<Furniture>` on idle frames.
+    let mut pending = Vec::new();
+    for (entity, mut furniture) in &mut pieces {
+        if furniture.dirty {
+            furniture.dirty = false;
+            pending.push((entity, furniture.clone()));
+        }
     }
 
     for (entity, furniture) in pending {
         let parts = crate::layout::model::solids(&furniture);
         commands.entity(entity).insert(Name::new(furniture.label()));
-        replace_children(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut images,
-            &mut material_cache,
-            &palette,
-            entity,
-            parts,
-            Some(&furniture),
-        );
+        replace_children(&mut commands, &mut assets, entity, parts, Some(&furniture));
     }
 }
 
@@ -81,11 +68,7 @@ pub fn sync_meshes(
 /// triangular prism.
 fn replace_children(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    images: &mut Assets<Image>,
-    material_cache: &mut MaterialCache,
-    palette: &Palette,
+    assets: &mut MeshAssets,
     entity: Entity,
     parts: Vec<Solid>,
     furniture: Option<&Furniture>,
@@ -117,22 +100,26 @@ fn replace_children(
                         )
                     };
                     (
-                        meshes.add(Cylinder::new(radius.max(0.001), length.max(0.001))),
+                        assets
+                            .meshes
+                            .add(Cylinder::new(radius.max(0.001), length.max(0.001))),
                         part.rotation * spin,
                     )
                 } else {
                     (
-                        meshes.add(crate::layout::model::shape_mesh(part.shape, part.size)),
+                        assets
+                            .meshes
+                            .add(crate::layout::model::shape_mesh(part.shape, part.size)),
                         part.rotation,
                     )
                 };
             Built {
                 mesh,
                 material: surface_material(
-                    materials,
-                    images,
-                    material_cache,
-                    palette,
+                    &mut assets.materials,
+                    &mut assets.images,
+                    &mut assets.material_cache,
+                    &assets.palette,
                     furniture,
                     part.role,
                 ),

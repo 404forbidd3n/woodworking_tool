@@ -1,6 +1,7 @@
 //! Orbit, picking, and the meshes for the block under construction.
 
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy_egui::EguiContext;
@@ -9,6 +10,7 @@ use crate::layout::model::{
     edge_band_size, mm_to_m, ray_aabb, ray_horizontal_plane, shape_mesh, snap_to_step,
     wrap_degrees, CustomBoard, CustomRole, Editor, LegStyle,
 };
+use crate::layout::view::{ORBIT_MAX_PITCH, ORBIT_MIN_PITCH};
 
 /// Gizmos for the component stage only, so the room camera does not draw them.
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -23,6 +25,15 @@ use super::{
 /// Grid step for dragging boards in the planner, in millimeters.
 const SNAP_MM: f32 = 10.0;
 
+/// Mouse and keyboard input read by [`pointer`].
+#[derive(SystemParam)]
+pub struct BuilderInput<'w> {
+    mouse: Res<'w, ButtonInput<MouseButton>>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    motion: Res<'w, AccumulatedMouseMotion>,
+    scroll: Res<'w, AccumulatedMouseScroll>,
+}
+
 /// System: mouse input in the planner window.
 ///
 /// While a drag is active it is applied every frame until the button is
@@ -32,10 +43,7 @@ pub fn pointer(
     mut plan: ResMut<ComponentPlan>,
     mut camera: Query<(&Camera, &GlobalTransform, &mut Transform), With<ComponentPlannerCamera>>,
     windows: Query<&Window, With<ComponentPlannerWindow>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    motion: Res<AccumulatedMouseMotion>,
-    scroll: Res<AccumulatedMouseScroll>,
+    input: BuilderInput,
     chrome: Res<BuilderChrome>,
 ) {
     let Ok((camera, camera_transform, mut transform)) = camera.single_mut() else {
@@ -47,31 +55,38 @@ pub fn pointer(
 
     if plan.drag.kind != DragKind::Idle {
         let button = plan.drag.button;
-        if mouse.pressed(button) {
+        if input.mouse.pressed(button) {
             if let Some(cursor) = window.cursor_position() {
                 plan.drag.cursor = cursor;
             }
-            plan.drag.moved += motion.delta.length();
+            plan.drag.moved += input.motion.delta.length();
             let cursor = plan.drag.cursor;
             apply_drag(
                 &mut plan,
                 camera,
                 camera_transform,
                 cursor,
-                motion.delta,
-                &keys,
+                input.motion.delta,
+                &input.keys,
             );
         } else {
             plan.drag.kind = DragKind::Idle;
         }
     } else if let Some(cursor) = window.cursor_position() {
         if !over_panels(cursor, &chrome) {
-            if scroll_lines(&scroll).abs() > f32::EPSILON {
-                let factor = (1.0 - scroll_lines(&scroll) * 0.08).clamp(0.7, 1.4);
+            if scroll_lines(&input.scroll).abs() > f32::EPSILON {
+                let factor = (1.0 - scroll_lines(&input.scroll) * 0.08).clamp(0.7, 1.4);
                 plan.orbit.distance = (plan.orbit.distance * factor).clamp(0.4, 12.0);
             }
-            if let Some(button) = just_pressed(&mouse) {
-                begin_drag(&mut plan, button, cursor, camera, camera_transform, &keys);
+            if let Some(button) = just_pressed(&input.mouse) {
+                begin_drag(
+                    &mut plan,
+                    button,
+                    cursor,
+                    camera,
+                    camera_transform,
+                    &input.keys,
+                );
             }
         }
     }
@@ -371,7 +386,8 @@ fn apply_drag(
     match plan.drag.kind {
         DragKind::Orbit => {
             plan.orbit.yaw -= delta.x * 0.005;
-            plan.orbit.pitch = (plan.orbit.pitch - delta.y * 0.005).clamp(0.08, 1.45);
+            plan.orbit.pitch =
+                (plan.orbit.pitch - delta.y * 0.005).clamp(ORBIT_MIN_PITCH, ORBIT_MAX_PITCH);
         }
         DragKind::Pan => {
             let scale = plan.orbit.distance * 0.001;
@@ -518,10 +534,10 @@ pub fn nudge_selection(
     }
     let control = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let command = keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight);
-    if plan.selected.is_none() || control {
-        if pan_builder(&mut plan.orbit, &keys) || plan.selected.is_none() {
-            return;
-        }
+    if (plan.selected.is_none() || control)
+        && (pan_builder(&mut plan.orbit, &keys) || plan.selected.is_none())
+    {
+        return;
     }
     let Some(index) = plan.selected.filter(|index| *index < plan.boards.len()) else {
         return;

@@ -99,7 +99,7 @@ pub(super) fn appliance(size: Vec3, kind: Kind) -> Vec<Solid> {
         Kind::RoundSink => round_sink(size),
         Kind::DoubleSink => rectangular_sink(size, 2),
         Kind::SinkFaucet => {
-            let tube = w.min(d).min(0.045).max(0.018);
+            let tube = w.min(d).clamp(0.018, 0.045);
             vec![
                 Solid::axis(
                     Vec3::new(tube * 2.2, 0.025, tube * 2.2),

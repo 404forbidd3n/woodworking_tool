@@ -18,6 +18,7 @@
 //! 7. [`in_room_section`] — a list of every piece in the room
 //! 8. [`selected_section`] — what is selected, and a button to edit it
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
@@ -42,6 +43,35 @@ use crate::theme::{self, dropdown, toolbar_frame};
 /// The query every sidebar section reads pieces through.
 type Pieces<'w, 's> = Query<'w, 's, (Entity, &'static mut Furniture, &'static mut Transform)>;
 
+/// Live room document state edited by the toolbar and sidebar.
+#[derive(SystemParam)]
+pub struct RoomDocument<'w, 's> {
+    pub commands: Commands<'w, 's>,
+    pub pieces: Pieces<'w, 's>,
+    pub selection: ResMut<'w, Selection>,
+    pub room: ResMut<'w, Room>,
+    pub editor: ResMut<'w, Editor>,
+    pub camera: Query<'w, 's, &'static mut OrbitCamera>,
+    pub history: ResMut<'w, History>,
+}
+
+/// Panel layout measurements and Properties UI state owned by [`sidebar`].
+#[derive(SystemParam)]
+pub struct SidebarPanels<'w> {
+    properties: ResMut<'w, PropertiesUi>,
+    sidebar_width: ResMut<'w, SidebarWidth>,
+    toolbar_height: ResMut<'w, ToolbarHeight>,
+}
+
+/// Cross-window planner resources touched by the toolbar and Customs list.
+#[derive(SystemParam)]
+pub struct PlannerLinks<'w> {
+    pub cut_job: ResMut<'w, CutJob>,
+    pub cut_window: ResMut<'w, CutWindow>,
+    pub component_window: ResMut<'w, ComponentWindow>,
+    pub library: Res<'w, CustomLibrary>,
+}
+
 // ---------------------------------------------------------------------------
 // The system
 // ---------------------------------------------------------------------------
@@ -49,20 +79,9 @@ type Pieces<'w, 's> = Query<'w, 's, (Entity, &'static mut Furniture, &'static mu
 /// The egui system for the main window. See the top of this file.
 pub fn sidebar(
     mut contexts: EguiContexts,
-    mut commands: Commands,
-    mut pieces: Pieces,
-    mut selection: ResMut<Selection>,
-    mut room: ResMut<Room>,
-    mut editor: ResMut<Editor>,
-    mut properties: ResMut<PropertiesUi>,
-    mut camera: Query<&mut OrbitCamera>,
-    mut sidebar_width: ResMut<SidebarWidth>,
-    mut toolbar_height: ResMut<ToolbarHeight>,
-    mut cut_job: ResMut<CutJob>,
-    mut cut_window: ResMut<CutWindow>,
-    mut component_window: ResMut<ComponentWindow>,
-    library: Res<CustomLibrary>,
-    mut history: ResMut<History>,
+    mut doc: RoomDocument,
+    mut panels: SidebarPanels,
+    mut planners: PlannerLinks,
     mut dialogs: NonSendMut<NativeDialog>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -87,27 +106,33 @@ pub fn sidebar(
     let undo_shortcut = !redo_shortcut
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
     if save_shortcut {
-        save_layout(&mut editor, &room, &pieces, &cut_job, &mut history);
+        save_layout(
+            &mut doc.editor,
+            &doc.room,
+            &doc.pieces,
+            &planners.cut_job,
+            &mut doc.history,
+        );
     }
     if undo_shortcut {
         perform_history(
             false,
-            &mut history,
-            &mut commands,
-            &mut room,
-            &mut editor,
-            &mut selection,
-            &pieces,
+            &mut doc.history,
+            &mut doc.commands,
+            &mut doc.room,
+            &mut doc.editor,
+            &mut doc.selection,
+            &doc.pieces,
         );
     } else if redo_shortcut {
         perform_history(
             true,
-            &mut history,
-            &mut commands,
-            &mut room,
-            &mut editor,
-            &mut selection,
-            &pieces,
+            &mut doc.history,
+            &mut doc.commands,
+            &mut doc.room,
+            &mut doc.editor,
+            &mut doc.selection,
+            &doc.pieces,
         );
     }
 
@@ -125,21 +150,9 @@ pub fn sidebar(
     let toolbar = egui::Panel::top("toolbar")
         .frame(toolbar_frame())
         .show(&mut viewport_ui, |ui| {
-            draw_toolbar(
-                ui,
-                &mut commands,
-                &mut room,
-                &mut editor,
-                &mut selection,
-                &pieces,
-                &mut cut_job,
-                &mut cut_window,
-                &mut component_window,
-                &mut history,
-                &mut dialogs,
-            );
+            draw_toolbar(ui, &mut doc, &mut planners, &mut dialogs);
         });
-    toolbar_height.0 = toolbar.response.rect.height();
+    panels.toolbar_height.0 = toolbar.response.rect.height();
 
     // --- Sidebar on the left -----------------------------------------------
 
@@ -149,23 +162,27 @@ pub fn sidebar(
         .frame(theme::sidebar_frame())
         .show(&mut viewport_ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                view_section(ui, &mut camera, &mut editor, &room, &selection, &pieces);
-                room_section(ui, &mut commands, &mut room, &mut selection);
-                furniture_section(ui, &mut commands, &room, &mut selection);
-                customs_section(ui, &mut commands, &room, &mut selection, &library);
-                surfaces_section(ui, &mut commands, &room, &mut selection);
-                appliances_section(ui, &mut commands, &room, &mut selection);
-                in_room_section(
+                view_section(
                     ui,
-                    &mut commands,
-                    &room,
-                    &mut editor,
-                    &mut selection,
-                    &mut camera,
-                    &pieces,
-                    &history,
+                    &mut doc.camera,
+                    &mut doc.editor,
+                    &doc.room,
+                    &doc.selection,
+                    &doc.pieces,
                 );
-                selected_section(ui, &selection, &pieces, &mut properties);
+                room_section(ui, &mut doc.commands, &mut doc.room, &mut doc.selection);
+                furniture_section(ui, &mut doc.commands, &doc.room, &mut doc.selection);
+                customs_section(
+                    ui,
+                    &mut doc.commands,
+                    &doc.room,
+                    &mut doc.selection,
+                    &planners.library,
+                );
+                surfaces_section(ui, &mut doc.commands, &doc.room, &mut doc.selection);
+                appliances_section(ui, &mut doc.commands, &doc.room, &mut doc.selection);
+                in_room_section(ui, &mut doc);
+                selected_section(ui, &doc.selection, &doc.pieces, &mut panels.properties);
             });
         });
 
@@ -173,7 +190,7 @@ pub fn sidebar(
 
     // Properties docks beside the sidebar, so the 3D view treats both as one strip.
     let mut chrome_right = panel.response.rect.right();
-    if properties.open {
+    if panels.properties.open {
         let docked = egui::Panel::left("properties")
             .resizable(true)
             .default_size(680.0)
@@ -181,31 +198,35 @@ pub fn sidebar(
             .show(&mut viewport_ui, |ui| {
                 draw_properties_panel(
                     ui,
-                    &mut properties,
-                    &mut commands,
-                    &mut pieces,
-                    &mut selection,
-                    &room,
+                    &mut panels.properties,
+                    &mut doc.commands,
+                    &mut doc.pieces,
+                    &mut doc.selection,
+                    &doc.room,
                 );
             });
         chrome_right = docked.response.rect.right();
     }
-    sidebar_width.0 = chrome_right;
-    draw_context_menu(ctx, &mut properties);
-    if let Some(confirmed) = draw_pending_action_dialog(ctx, &mut editor, history.is_dirty()) {
+    panels.sidebar_width.0 = chrome_right;
+    draw_context_menu(ctx, &mut panels.properties);
+    if let Some(confirmed) =
+        draw_pending_action_dialog(ctx, &mut doc.editor, doc.history.is_dirty())
+    {
         match confirmed {
-            PendingRoomAction::Load => begin_dialog(&mut dialogs, &mut editor, DialogRequest::Open),
+            PendingRoomAction::Load => {
+                begin_dialog(&mut dialogs, &mut doc.editor, DialogRequest::Open)
+            }
             PendingRoomAction::Clear => {
-                clear_room(&mut commands, &pieces, &mut editor, &mut selection)
+                clear_room(&mut doc.commands, &doc.pieces, &mut doc.editor, &mut doc.selection)
             }
             PendingRoomAction::ExampleKitchen => {
                 apply_example_kitchen(
-                    &mut commands,
-                    &pieces,
-                    &room,
-                    &mut editor,
-                    &mut selection,
-                    &mut camera,
+                    &mut doc.commands,
+                    &doc.pieces,
+                    &doc.room,
+                    &mut doc.editor,
+                    &mut doc.selection,
+                    &mut doc.camera,
                 );
             }
         }
@@ -220,7 +241,7 @@ pub fn sidebar(
 fn view_section(
     ui: &mut egui::Ui,
     camera: &mut Query<&mut OrbitCamera>,
-    editor: &mut Editor,
+    editor: &mut ResMut<Editor>,
     room: &Room,
     selection: &Selection,
     pieces: &Pieces,
@@ -262,8 +283,17 @@ fn view_section(
             }
         });
         ui.separator();
-        ui.checkbox(&mut editor.snap_enabled, "Snap moves to a grid");
-        mm_row(ui, "Step", &mut editor.snap_mm, 1.0..=500.0);
+        let mut snap_enabled = editor.snap_enabled;
+        if ui
+            .checkbox(&mut snap_enabled, "Snap moves to a grid")
+            .changed()
+        {
+            editor.snap_enabled = snap_enabled;
+        }
+        let mut snap_mm = editor.snap_mm;
+        if mm_row(ui, "Step", &mut snap_mm, 1.0..=500.0) {
+            editor.snap_mm = snap_mm;
+        }
     });
 }
 
@@ -272,7 +302,7 @@ fn view_section(
 fn room_section(
     ui: &mut egui::Ui,
     commands: &mut Commands,
-    room: &mut Room,
+    room: &mut ResMut<Room>,
     selection: &mut Selection,
 ) {
     dropdown(ui, "Room", true, |ui| {
@@ -282,8 +312,20 @@ fn room_section(
             room.show_walls = show_walls;
             room.dirty = true;
         }
-        ui.checkbox(&mut room.edit_enabled, "Enable room editing");
-        ui.checkbox(&mut room.show_measurements, "Show room measurements");
+        let mut edit_enabled = room.edit_enabled;
+        if ui
+            .checkbox(&mut edit_enabled, "Enable room editing")
+            .changed()
+        {
+            room.edit_enabled = edit_enabled;
+        }
+        let mut show_measurements = room.show_measurements;
+        if ui
+            .checkbox(&mut show_measurements, "Show room measurements")
+            .changed()
+        {
+            room.show_measurements = show_measurements;
+        }
         ui.add_enabled_ui(room.show_walls, |ui| {
             for side in WallSide::ALL {
                 let mut visible = room.walls.visible(side);
@@ -314,8 +356,10 @@ fn room_section(
             ui.separator();
             ui.strong("Doors & windows");
             let mut remove = None;
-            let mut openings_changed = false;
-            for (index, opening) in room.openings.iter_mut().enumerate() {
+            let opening_count = room.openings.len();
+            for index in 0..opening_count {
+                let mut opening = room.openings[index].clone();
+                let mut opening_changed = false;
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt(("opening_kind", index))
@@ -324,10 +368,10 @@ fn room_section(
                                 OpeningKind::Window => "Window",
                             })
                             .show_ui(ui, |ui| {
-                                openings_changed |= ui
+                                opening_changed |= ui
                                     .selectable_value(&mut opening.kind, OpeningKind::Door, "Door")
                                     .changed();
-                                openings_changed |= ui
+                                opening_changed |= ui
                                     .selectable_value(
                                         &mut opening.kind,
                                         OpeningKind::Window,
@@ -339,7 +383,7 @@ fn room_section(
                             .selected_text(opening.wall.label())
                             .show_ui(ui, |ui| {
                                 for wall in WallSide::ALL {
-                                    openings_changed |= ui
+                                    opening_changed |= ui
                                         .selectable_value(&mut opening.wall, wall, wall.label())
                                         .changed();
                                 }
@@ -348,20 +392,24 @@ fn room_section(
                             remove = Some(index);
                         }
                     });
-                    openings_changed |=
+                    opening_changed |=
                         mm_row(ui, "Position", &mut opening.offset_mm, 0.0..=30000.0);
-                    openings_changed |= mm_row(ui, "Width", &mut opening.width_mm, 100.0..=10000.0);
-                    openings_changed |=
+                    opening_changed |= mm_row(ui, "Width", &mut opening.width_mm, 100.0..=10000.0);
+                    opening_changed |=
                         mm_row(ui, "Height", &mut opening.height_mm, 100.0..=6000.0);
                     if opening.kind == OpeningKind::Window {
-                        openings_changed |=
+                        opening_changed |=
                             mm_row(ui, "Sill height", &mut opening.sill_mm, 0.0..=5000.0);
-                    } else {
+                    } else if opening.sill_mm != 0.0 {
                         opening.sill_mm = 0.0;
+                        opening_changed = true;
                     }
                 });
+                if opening_changed {
+                    room.openings[index] = opening;
+                    room.dirty = true;
+                }
             }
-            room.dirty |= openings_changed;
             if let Some(index) = remove {
                 room.openings.remove(index);
                 room.dirty = true;
@@ -378,12 +426,9 @@ fn room_section(
             });
             // Keep every opening inside its wall after any edit above.
             if room.dirty {
-                sanitize_openings(
-                    room.width_mm,
-                    room.depth_mm,
-                    room.wall_height_mm,
-                    &mut room.openings,
-                );
+                let (width_mm, depth_mm, wall_height_mm) =
+                    (room.width_mm, room.depth_mm, room.wall_height_mm);
+                sanitize_openings(width_mm, depth_mm, wall_height_mm, &mut room.openings);
             }
 
             // Pipes are pieces like any other, but they belong to the room.
@@ -564,19 +609,11 @@ fn appliances_section(
 
 /// A clickable list of every piece in the room, plus "Example kitchen" and
 /// "Clear". Pipes are listed but only selectable while room editing is on.
-fn in_room_section(
-    ui: &mut egui::Ui,
-    commands: &mut Commands,
-    room: &Room,
-    editor: &mut Editor,
-    selection: &mut Selection,
-    camera: &mut Query<&mut OrbitCamera>,
-    pieces: &Pieces,
-    history: &History,
-) {
+fn in_room_section(ui: &mut egui::Ui, doc: &mut RoomDocument) {
     dropdown(ui, "In the room", false, |ui| {
         // (entity, row label, is it a pipe)
-        let rows: Vec<(Entity, String, bool)> = pieces
+        let rows: Vec<(Entity, String, bool)> = doc
+            .pieces
             .iter()
             .map(|(entity, furniture, _)| {
                 (
@@ -596,25 +633,41 @@ fn in_room_section(
             ui.label("Nothing yet.");
         }
         for (entity, label, is_pipe) in &rows {
-            let selected = selection.contains(*entity);
+            let selected = doc.selection.contains(*entity);
             let row = ui.add_enabled(
-                room.edit_enabled || !is_pipe,
+                doc.room.edit_enabled || !is_pipe,
                 egui::Button::selectable(selected, label),
             );
             if row.clicked() {
-                selection.set_only(*entity);
+                doc.selection.set_only(*entity);
             }
         }
         ui.horizontal(|ui| {
             if ui.button("Example kitchen").clicked()
-                && editor.request_action(PendingRoomAction::ExampleKitchen, history.is_dirty())
+                && doc
+                    .editor
+                    .request_action(PendingRoomAction::ExampleKitchen, doc.history.is_dirty())
             {
-                apply_example_kitchen(commands, pieces, room, editor, selection, camera);
+                apply_example_kitchen(
+                    &mut doc.commands,
+                    &doc.pieces,
+                    &doc.room,
+                    &mut doc.editor,
+                    &mut doc.selection,
+                    &mut doc.camera,
+                );
             }
             if ui.button("Clear").clicked()
-                && editor.request_action(PendingRoomAction::Clear, history.is_dirty())
+                && doc
+                    .editor
+                    .request_action(PendingRoomAction::Clear, doc.history.is_dirty())
             {
-                clear_room(commands, pieces, editor, selection);
+                clear_room(
+                    &mut doc.commands,
+                    &doc.pieces,
+                    &mut doc.editor,
+                    &mut doc.selection,
+                );
             }
         });
     });
@@ -657,14 +710,14 @@ fn apply_example_kitchen(
 /// discard unsaved edits.
 fn draw_pending_action_dialog(
     ctx: &egui::Context,
-    editor: &mut Editor,
+    editor: &mut ResMut<Editor>,
     dirty: bool,
 ) -> Option<PendingRoomAction> {
+    let action = editor.pending_action?;
     if !dirty {
         editor.cancel_pending_action();
         return None;
     }
-    let action = editor.pending_action?;
     let (message, confirm_label) = match action {
         PendingRoomAction::Load => (
             "Discard unsaved changes and load another project?",

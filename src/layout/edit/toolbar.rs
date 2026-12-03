@@ -1,36 +1,26 @@
 //! The bar across the top of the window: app name, open file, the two
 //! planner buttons in the middle, and Undo / Redo / Load / Save on the right.
 
-use bevy::prelude::*;
 use bevy_egui::egui;
 
 use super::files::{begin_dialog, perform_history, save_layout};
-use crate::builder::{self, ComponentWindow};
-use crate::cutting::{self, CutJob, CutWindow};
-use crate::layout::history::History;
-use crate::layout::model::{
-    resolve_layout_path, Editor, Furniture, PendingRoomAction, Room, Selection,
-};
+use super::sidebar::{PlannerLinks, RoomDocument};
+use crate::builder;
+use crate::cutting;
+use crate::layout::model::{resolve_layout_path, PendingRoomAction};
 use crate::layout::project::{DialogRequest, NativeDialog};
 use crate::theme;
 
 /// The top bar. See the top of this file.
 pub(super) fn draw_toolbar(
     ui: &mut egui::Ui,
-    commands: &mut Commands,
-    room: &mut Room,
-    editor: &mut Editor,
-    selection: &mut Selection,
-    pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
-    cut_job: &mut CutJob,
-    cut_window: &mut CutWindow,
-    component_window: &mut ComponentWindow,
-    history: &mut History,
+    doc: &mut RoomDocument,
+    planners: &mut PlannerLinks,
     dialogs: &mut NativeDialog,
 ) {
     let cream = theme::ink();
     let muted = theme::muted();
-    let error = editor.status.starts_with("Could") || editor.status.starts_with("No file");
+    let error = doc.editor.status.starts_with("Could") || doc.editor.status.starts_with("No file");
     ui.horizontal(|ui| {
         ui.set_min_height(48.0);
         let origin = ui.cursor().min;
@@ -49,9 +39,12 @@ pub(super) fn draw_toolbar(
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(toolbar_file_label(&editor.path, history.is_dirty()))
-                        .strong()
-                        .color(cream),
+                    egui::RichText::new(toolbar_file_label(
+                        &doc.editor.path,
+                        doc.history.is_dirty(),
+                    ))
+                    .strong()
+                    .color(cream),
                 );
             });
         let planner = |label: &str| {
@@ -70,7 +63,7 @@ pub(super) fn draw_toolbar(
             )
             .clicked()
         {
-            cutting::request_open(cut_window);
+            cutting::request_open(&mut planners.cut_window);
         }
         if ui
             .put(
@@ -79,39 +72,63 @@ pub(super) fn draw_toolbar(
             )
             .clicked()
         {
-            builder::request_open(component_window);
+            builder::request_open(&mut planners.component_window);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(history.can_redo(), egui::Button::new("Redo"))
+                .add_enabled(doc.history.can_redo(), egui::Button::new("Redo"))
                 .clicked()
             {
-                perform_history(true, history, commands, room, editor, selection, pieces);
+                perform_history(
+                    true,
+                    &mut doc.history,
+                    &mut doc.commands,
+                    &mut doc.room,
+                    &mut doc.editor,
+                    &mut doc.selection,
+                    &doc.pieces,
+                );
             }
             if ui
-                .add_enabled(history.can_undo(), egui::Button::new("Undo"))
+                .add_enabled(doc.history.can_undo(), egui::Button::new("Undo"))
                 .clicked()
             {
-                perform_history(false, history, commands, room, editor, selection, pieces);
+                perform_history(
+                    false,
+                    &mut doc.history,
+                    &mut doc.commands,
+                    &mut doc.room,
+                    &mut doc.editor,
+                    &mut doc.selection,
+                    &doc.pieces,
+                );
             }
             if ui.button("Load").clicked()
-                && editor.request_action(PendingRoomAction::Load, history.is_dirty())
+                && doc
+                    .editor
+                    .request_action(PendingRoomAction::Load, doc.history.is_dirty())
             {
-                begin_dialog(dialogs, editor, DialogRequest::Open);
+                begin_dialog(dialogs, &mut doc.editor, DialogRequest::Open);
             }
             if ui.button("Save").clicked() {
-                save_layout(editor, room, pieces, cut_job, history);
+                save_layout(
+                    &mut doc.editor,
+                    &doc.room,
+                    &doc.pieces,
+                    &planners.cut_job,
+                    &mut doc.history,
+                );
             }
             if ui.button("Save As").clicked() {
-                begin_dialog(dialogs, editor, DialogRequest::Save);
+                begin_dialog(dialogs, &mut doc.editor, DialogRequest::Save);
             }
-            if !editor.status.is_empty() {
+            if !doc.editor.status.is_empty() {
                 let color = if error {
                     egui::Color32::from_rgb(255, 186, 150)
                 } else {
                     muted
                 };
-                ui.label(egui::RichText::new(editor.status.as_str()).color(color));
+                ui.label(egui::RichText::new(doc.editor.status.as_str()).color(color));
             }
         });
     });

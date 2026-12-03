@@ -14,72 +14,72 @@
 //! Undo, redo, and save (Cmd+Z / Cmd+Shift+Z / Cmd+S) are read by egui in
 //! `sidebar.rs` instead, because egui consumes those keys first.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
-use bevy_egui::input::EguiWantsInput;
 
 use super::camera::pan_camera;
-use super::pointer::over_chrome;
+use super::pointer::ChromeRead;
 use super::spawn::place_at_center;
-use super::{PropertiesUi, SidebarWidth, ToolbarHeight};
 use crate::layout::model::{
     m_to_mm, mm_to_m, quarter_turns, rotation_from_turns, Editor, Furniture, Room, Selection,
 };
 use crate::layout::view::OrbitCamera;
 
+/// Room state edited by [`shortcuts`].
+#[derive(SystemParam)]
+pub struct ShortcutScene<'w, 's> {
+    selection: ResMut<'w, Selection>,
+    pieces: Query<'w, 's, (Entity, &'static Furniture, &'static mut Transform)>,
+    camera: Query<'w, 's, &'static mut OrbitCamera>,
+    room: Res<'w, Room>,
+    editor: Res<'w, Editor>,
+}
+
 /// System: the keyboard shortcuts listed at the top of this file.
 pub fn shortcuts(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut selection: ResMut<Selection>,
-    mut pieces: Query<(Entity, &Furniture, &mut Transform)>,
-    mut camera: Query<&mut OrbitCamera>,
-    room: Res<Room>,
-    editor: Res<Editor>,
-    egui: Res<EguiWantsInput>,
-    sidebar: Res<SidebarWidth>,
-    toolbar: Res<ToolbarHeight>,
-    properties: Res<PropertiesUi>,
-    window: Query<&Window, With<PrimaryWindow>>,
+    mut scene: ShortcutScene,
+    chrome: ChromeRead,
 ) {
     // Number fields use the arrow keys. Don't also nudge a cabinet.
     // Keys typed in the component planner belong to that window.
-    let main_focused = window.iter().next().is_some_and(|window| window.focused);
-    if !main_focused
-        || egui.wants_any_keyboard_input()
-        || over_chrome(&window, &sidebar, &toolbar, &properties)
+    if !chrome.main_focused()
+        || chrome.egui.wants_any_keyboard_input()
+        || chrome.over_chrome()
     {
         return;
     }
 
-    selection.retain(|entity| {
-        pieces
+    scene.selection.retain(|entity| {
+        scene
+            .pieces
             .get(entity)
-            .is_ok_and(|(_, furniture, _)| room.edit_enabled || !furniture.kind.is_pipe())
+            .is_ok_and(|(_, furniture, _)| scene.room.edit_enabled || !furniture.kind.is_pipe())
     });
-    if selection.is_empty() {
+    if scene.selection.is_empty() {
         if keys.just_pressed(KeyCode::KeyF) {
-            if let Ok(mut orbit) = camera.single_mut() {
-                orbit.frame_room(&room);
+            if let Ok(mut orbit) = scene.camera.single_mut() {
+                orbit.frame_room(&scene.room);
             }
         }
-        if let Ok(mut orbit) = camera.single_mut() {
+        if let Ok(mut orbit) = scene.camera.single_mut() {
             pan_camera(&mut orbit, &keys);
         }
         return;
     }
 
     if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace) {
-        for entity in selection.entities.drain(..) {
+        for entity in scene.selection.entities.drain(..) {
             commands.entity(entity).despawn();
         }
-        selection.primary = None;
+        scene.selection.primary = None;
         return;
     }
 
     if keys.just_pressed(KeyCode::KeyR) {
-        for entity in selection.entities.iter().copied() {
-            if let Ok((_, _, mut transform)) = pieces.get_mut(entity) {
+        for entity in scene.selection.entities.iter().copied() {
+            if let Ok((_, _, mut transform)) = scene.pieces.get_mut(entity) {
                 let turns = (quarter_turns(transform.rotation) + 1) % 4;
                 transform.rotation = rotation_from_turns(turns);
             }
@@ -88,13 +88,13 @@ pub fn shortcuts(
 
     if keys.just_pressed(KeyCode::KeyD) {
         let mut copies = Vec::new();
-        for entity in selection.entities.iter().copied() {
-            if let Ok((_, furniture, transform)) = pieces.get(entity) {
+        for entity in scene.selection.entities.iter().copied() {
+            if let Ok((_, furniture, transform)) = scene.pieces.get(entity) {
                 let mut copy = furniture.clone();
                 copy.dirty = true;
                 copy.name = format!("{} copy", copy.name);
                 let placed = place_at_center(
-                    &room,
+                    &scene.room,
                     m_to_mm(transform.translation.y),
                     quarter_turns(transform.rotation),
                 );
@@ -102,16 +102,16 @@ pub fn shortcuts(
             }
         }
         if !copies.is_empty() {
-            selection.entities = copies;
-            selection.primary = selection.entities.last().copied();
+            scene.selection.entities = copies;
+            scene.selection.primary = scene.selection.entities.last().copied();
         }
     }
 
     if keys.just_pressed(KeyCode::KeyF) {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for entity in selection.entities.iter().copied() {
-            if let Ok((_, furniture, transform)) = pieces.get(entity) {
+        for entity in scene.selection.entities.iter().copied() {
+            if let Ok((_, furniture, transform)) = scene.pieces.get(entity) {
                 let size = furniture.size_meters();
                 min = min
                     .min(transform.translation - Vec3::X * size.x * 0.5 - Vec3::Z * size.z * 0.5);
@@ -121,7 +121,7 @@ pub fn shortcuts(
         }
         if min.x < f32::MAX {
             let size = max - min;
-            if let Ok(mut orbit) = camera.single_mut() {
+            if let Ok(mut orbit) = scene.camera.single_mut() {
                 orbit.frame_piece(
                     Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5),
                     size,
@@ -131,19 +131,19 @@ pub fn shortcuts(
     }
 
     if control_held(&keys) {
-        if let Ok(mut orbit) = camera.single_mut() {
+        if let Ok(mut orbit) = scene.camera.single_mut() {
             pan_camera(&mut orbit, &keys);
         }
         return;
     }
 
-    let step = if editor.snap_enabled {
-        mm_to_m(editor.snap_mm.max(1.0))
+    let step = if scene.editor.snap_enabled {
+        mm_to_m(scene.editor.snap_mm.max(1.0))
     } else {
         0.01
     };
-    for entity in selection.entities.iter().copied() {
-        let Ok((_, _, mut transform)) = pieces.get_mut(entity) else {
+    for entity in scene.selection.entities.iter().copied() {
+        let Ok((_, _, mut transform)) = scene.pieces.get_mut(entity) else {
             continue;
         };
         // On a plan, "up" is toward the back wall, which is -Z.
