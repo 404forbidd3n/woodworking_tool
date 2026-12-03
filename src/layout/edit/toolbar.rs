@@ -8,7 +8,9 @@ use super::files::{begin_dialog, perform_history, save_layout};
 use crate::builder::{self, ComponentWindow};
 use crate::cutting::{self, CutJob, CutWindow};
 use crate::layout::history::History;
-use crate::layout::model::{resolve_layout_path, Editor, Furniture, Room, Selection};
+use crate::layout::model::{
+    resolve_layout_path, Editor, Furniture, PendingRoomAction, Room, Selection,
+};
 use crate::layout::project::{DialogRequest, NativeDialog};
 use crate::theme;
 
@@ -47,7 +49,7 @@ pub(super) fn draw_toolbar(
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(layout_label(&editor.path))
+                    egui::RichText::new(toolbar_file_label(&editor.path, history.is_dirty()))
                         .strong()
                         .color(cream),
                 );
@@ -92,11 +94,13 @@ pub(super) fn draw_toolbar(
             {
                 perform_history(false, history, commands, room, editor, selection, pieces);
             }
-            if ui.button("Load").clicked() {
+            if ui.button("Load").clicked()
+                && editor.request_action(PendingRoomAction::Load, history.is_dirty())
+            {
                 begin_dialog(dialogs, editor, DialogRequest::Open);
             }
             if ui.button("Save").clicked() {
-                save_layout(editor, room, pieces, cut_job);
+                save_layout(editor, room, pieces, cut_job, history);
             }
             if ui.button("Save As").clicked() {
                 begin_dialog(dialogs, editor, DialogRequest::Save);
@@ -121,4 +125,34 @@ pub(super) fn layout_label(path: &str) -> String {
         .strip_prefix(crate::layout::model::project_dir())
         .map(|relative| relative.display().to_string())
         .unwrap_or_else(|_| resolved.display().to_string())
+}
+
+/// Toolbar chip text for the active file, with a `*` marker when there are
+/// unsaved edits.
+pub(super) fn toolbar_file_label(path: &str, dirty: bool) -> String {
+    let label = layout_label(path);
+    if dirty {
+        format!("{label} *")
+    } else {
+        label
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_file_label_marks_unsaved_changes_with_asterisk() {
+        assert_eq!(toolbar_file_label("layout.json", false), "layout.json");
+        assert_eq!(toolbar_file_label("layout.json", true), "layout.json *");
+        assert_eq!(
+            toolbar_file_label("jobs/kitchen.json", false),
+            "jobs/kitchen.json"
+        );
+        assert_eq!(
+            toolbar_file_label("jobs/kitchen.json", true),
+            "jobs/kitchen.json *"
+        );
+    }
 }

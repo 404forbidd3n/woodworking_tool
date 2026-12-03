@@ -21,7 +21,7 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
-use super::files::{perform_history, save_layout};
+use super::files::{begin_dialog, perform_history, save_layout};
 use super::library::library_button;
 use super::properties::{draw_context_menu, draw_properties_panel};
 use super::spawn::{add_custom, add_piece, despawn_all};
@@ -33,9 +33,9 @@ use crate::cutting::{CutJob, CutWindow};
 use crate::layout::history::History;
 use crate::layout::model::{
     example_layout, sanitize_openings, CornerStyle, Editor, Furniture, Kind, Opening, OpeningKind,
-    PipeColor, Placement, Room, Selection, WallSide, JOLLY_DEFAULT_MM,
+    PendingRoomAction, PipeColor, Placement, Room, Selection, WallSide, JOLLY_DEFAULT_MM,
 };
-use crate::layout::project::NativeDialog;
+use crate::layout::project::{DialogRequest, NativeDialog};
 use crate::layout::view::OrbitCamera;
 use crate::theme::{self, dropdown, toolbar_frame};
 
@@ -87,7 +87,7 @@ pub fn sidebar(
     let undo_shortcut = !redo_shortcut
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
     if save_shortcut {
-        save_layout(&mut editor, &room, &pieces, &cut_job);
+        save_layout(&mut editor, &room, &pieces, &cut_job, &mut history);
     }
     if undo_shortcut {
         perform_history(
@@ -163,6 +163,7 @@ pub fn sidebar(
                     &mut selection,
                     &mut camera,
                     &pieces,
+                    &history,
                 );
                 selected_section(ui, &selection, &pieces, &mut properties);
             });
@@ -191,6 +192,24 @@ pub fn sidebar(
     }
     sidebar_width.0 = chrome_right;
     draw_context_menu(ctx, &mut properties);
+    if let Some(confirmed) = draw_pending_action_dialog(ctx, &mut editor, history.is_dirty()) {
+        match confirmed {
+            PendingRoomAction::Load => begin_dialog(&mut dialogs, &mut editor, DialogRequest::Open),
+            PendingRoomAction::Clear => {
+                clear_room(&mut commands, &pieces, &mut editor, &mut selection)
+            }
+            PendingRoomAction::ExampleKitchen => {
+                apply_example_kitchen(
+                    &mut commands,
+                    &pieces,
+                    &room,
+                    &mut editor,
+                    &mut selection,
+                    &mut camera,
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +572,7 @@ fn in_room_section(
     selection: &mut Selection,
     camera: &mut Query<&mut OrbitCamera>,
     pieces: &Pieces,
+    history: &History,
 ) {
     dropdown(ui, "In the room", false, |ui| {
         // (entity, row label, is it a pipe)
@@ -586,24 +606,105 @@ fn in_room_section(
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("Example kitchen").clicked() {
-                despawn_all(commands, &rows);
-                for (furniture, transform) in example_layout() {
-                    commands.spawn((furniture, transform));
-                }
-                selection.clear();
-                if let Ok(mut orbit) = camera.single_mut() {
-                    orbit.frame_room(room);
-                }
-                editor.status = "Example kitchen placed.".into();
+            if ui.button("Example kitchen").clicked()
+                && editor.request_action(PendingRoomAction::ExampleKitchen, history.is_dirty())
+            {
+                apply_example_kitchen(commands, pieces, room, editor, selection, camera);
             }
-            if ui.button("Clear").clicked() {
-                despawn_all(commands, &rows);
-                selection.clear();
-                editor.status = "Room cleared.".into();
+            if ui.button("Clear").clicked()
+                && editor.request_action(PendingRoomAction::Clear, history.is_dirty())
+            {
+                clear_room(commands, pieces, editor, selection);
             }
         });
     });
+}
+
+/// Remove all furniture (leaving utility pipes in place).
+fn clear_room(
+    commands: &mut Commands,
+    pieces: &Pieces,
+    editor: &mut Editor,
+    selection: &mut Selection,
+) {
+    despawn_all(commands, pieces);
+    selection.clear();
+    editor.status = "Room cleared.".into();
+}
+
+/// Replace all furniture with the built-in example kitchen and frame the room.
+fn apply_example_kitchen(
+    commands: &mut Commands,
+    pieces: &Pieces,
+    room: &Room,
+    editor: &mut Editor,
+    selection: &mut Selection,
+    camera: &mut Query<&mut OrbitCamera>,
+) {
+    despawn_all(commands, pieces);
+    for (furniture, transform) in example_layout() {
+        commands.spawn((furniture, transform));
+    }
+    selection.clear();
+    if let Ok(mut orbit) = camera.single_mut() {
+        orbit.frame_room(room);
+    }
+    editor.status = "Example kitchen placed.".into();
+}
+
+/// Confirmation prompt shown when a destructive room action would discard
+/// unsaved changes. Returns the confirmed action when the user chooses to
+/// discard unsaved edits.
+fn draw_pending_action_dialog(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    dirty: bool,
+) -> Option<PendingRoomAction> {
+    if !dirty {
+        editor.cancel_pending_action();
+        return None;
+    }
+    let action = editor.pending_action?;
+    let (message, confirm_label) = match action {
+        PendingRoomAction::Load => (
+            "Discard unsaved changes and load another project?",
+            "Discard & Load",
+        ),
+        PendingRoomAction::Clear => (
+            "Discard unsaved changes and clear all furniture from the room?",
+            "Discard & Clear",
+        ),
+        PendingRoomAction::ExampleKitchen => (
+            "Discard unsaved changes and replace the room with the example kitchen?",
+            "Discard & Replace",
+        ),
+    };
+    let mut confirm = false;
+    let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Window::new("Unsaved changes")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.label(message);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(confirm_label).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        editor.take_pending_action()
+    } else {
+        if cancel {
+            editor.cancel_pending_action();
+        }
+        None
+    }
 }
 
 /// The name of the primary selection and a button that opens Properties.

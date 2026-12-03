@@ -1213,3 +1213,43 @@ fn write_project_round_trips_overwrites_and_preserves_on_failure() {
         }
     }
 }
+
+#[test]
+fn editor_pending_action_runs_immediately_when_clean_and_queues_when_dirty() {
+    let mut editor = Editor::default();
+    assert_eq!(editor.pending_action, None);
+
+    // Clean state executes immediately and never queues confirmation.
+    assert!(editor.request_action(PendingRoomAction::Load, false));
+    assert_eq!(editor.pending_action, None);
+    assert!(editor.request_action(PendingRoomAction::Clear, false));
+    assert_eq!(editor.pending_action, None);
+
+    // Dirty state queues confirmation and returns false.
+    assert!(!editor.request_action(PendingRoomAction::Clear, true));
+    assert_eq!(editor.pending_action, Some(PendingRoomAction::Clear));
+
+    // Requesting a different destructive action while dirty replaces the queued one.
+    assert!(!editor.request_action(PendingRoomAction::ExampleKitchen, true));
+    assert_eq!(
+        editor.pending_action,
+        Some(PendingRoomAction::ExampleKitchen)
+    );
+
+    // Confirming consumes the queued action once.
+    assert_eq!(
+        editor.take_pending_action(),
+        Some(PendingRoomAction::ExampleKitchen)
+    );
+    assert_eq!(editor.take_pending_action(), None);
+
+    // Cancelling dismisses any queued action.
+    assert!(!editor.request_action(PendingRoomAction::Load, true));
+    editor.cancel_pending_action();
+    assert_eq!(editor.pending_action, None);
+
+    // Requesting while clean also clears any previously queued action.
+    assert!(!editor.request_action(PendingRoomAction::Load, true));
+    assert!(editor.request_action(PendingRoomAction::Load, false));
+    assert_eq!(editor.pending_action, None);
+}

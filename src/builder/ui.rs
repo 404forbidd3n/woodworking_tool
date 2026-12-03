@@ -8,7 +8,9 @@ use bevy_egui::{egui, EguiContext};
 use crate::layout::model::{BoardShape, CustomBoard, CustomRole, LegStyle};
 use crate::theme;
 
-use super::{BuilderChrome, ComponentPlan, ComponentPlannerCamera, CustomLibrary};
+use super::{
+    BuilderChrome, ComponentPlan, ComponentPlannerCamera, CustomLibrary, PendingBuilderAction,
+};
 
 /// egui system for the planner window: the toolbar and the sidebar. It also
 /// records how much space they take in [`BuilderChrome`].
@@ -67,11 +69,24 @@ pub fn draw(
     chrome.sidebar = side.response.rect.right();
 }
 
+/// Title shown in the component planner toolbar, with a `*` marker when the
+/// block has unsaved changes.
+pub(crate) fn toolbar_title(dirty: bool) -> &'static str {
+    if dirty {
+        "Component planner *"
+    } else {
+        "Component planner"
+    }
+}
+
 /// Title, Save type, New block, Undo / Redo, and the status message.
 fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut CustomLibrary) {
+    if !plan.is_dirty() {
+        plan.cancel_pending_action();
+    }
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Component planner")
+            egui::RichText::new(toolbar_title(plan.is_dirty()))
                 .strong()
                 .size(16.0)
                 .color(theme::heading()),
@@ -80,7 +95,7 @@ fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut Custo
             library.save_plan(plan);
         }
         if ui.button("New block").clicked() {
-            plan.new_block();
+            plan.request_new_block();
         }
         if ui
             .add_enabled(plan.can_undo(), egui::Button::new("Undo"))
@@ -100,6 +115,37 @@ fn draw_toolbar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut Custo
             ui.label(egui::RichText::new(plan.status.as_str()).color(theme::muted()));
         }
     });
+    if let Some(action) = plan.pending_action.clone() {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(theme::chip())
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let prompt = match &action {
+                        PendingBuilderAction::NewBlock => {
+                            "Discard unsaved changes and start a new block?".to_owned()
+                        }
+                        PendingBuilderAction::LoadType(block) => {
+                            format!("Discard unsaved changes and load {}?", block.name)
+                        }
+                    };
+                    ui.label(
+                        egui::RichText::new(prompt)
+                            .strong()
+                            .color(egui::Color32::from_rgb(255, 186, 150)),
+                    );
+                    if ui.button("Discard").clicked() {
+                        plan.confirm_pending_action();
+                    }
+                    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    if ui.button("Cancel").clicked() || escape {
+                        plan.cancel_pending_action();
+                    }
+                });
+            });
+    }
 }
 
 /// Everything on the left: help text, name, "Add a board" buttons, the list
@@ -264,7 +310,7 @@ fn draw_sidebar(ui: &mut egui::Ui, plan: &mut ComponentPlan, library: &mut Custo
                     }
                 }
                 if let Some(block) = load {
-                    plan.load_type(&block);
+                    plan.request_load_type(block);
                 }
                 if let Some(name) = rename_start {
                     plan.begin_rename(&name);
@@ -581,5 +627,11 @@ mod tests {
         for (field, expected) in cases {
             assert_eq!(field.label(), expected);
         }
+    }
+
+    #[test]
+    fn toolbar_title_marks_unsaved_changes_with_asterisk() {
+        assert_eq!(toolbar_title(false), "Component planner");
+        assert_eq!(toolbar_title(true), "Component planner *");
     }
 }

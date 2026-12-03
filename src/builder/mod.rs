@@ -283,6 +283,17 @@ impl BuilderOrbit {
     }
 }
 
+/// Default name for a fresh empty block.
+const DEFAULT_BLOCK_NAME: &str = "New block";
+
+/// A destructive planner action waiting for user confirmation because the
+/// current block has unsaved changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingBuilderAction {
+    NewBlock,
+    LoadType(CustomType),
+}
+
 /// One undoable snapshot of the boards and selection in [`ComponentPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlanSnapshot {
@@ -304,6 +315,9 @@ pub struct ComponentPlan {
     pub(crate) rename_target: Option<String>,
     pub(crate) rename_draft: String,
     pub(crate) ui_field_editing: Option<(usize, &'static str)>,
+    pub pending_action: Option<PendingBuilderAction>,
+    saved_name: String,
+    saved_boards: Vec<CustomBoard>,
     undo_stack: Vec<PlanSnapshot>,
     redo_stack: Vec<PlanSnapshot>,
 }
@@ -311,7 +325,7 @@ pub struct ComponentPlan {
 impl Default for ComponentPlan {
     fn default() -> Self {
         Self {
-            name: "New block".into(),
+            name: DEFAULT_BLOCK_NAME.into(),
             boards: Vec::new(),
             selected: None,
             mesh_dirty: true,
@@ -321,6 +335,9 @@ impl Default for ComponentPlan {
             rename_target: None,
             rename_draft: String::new(),
             ui_field_editing: None,
+            pending_action: None,
+            saved_name: DEFAULT_BLOCK_NAME.into(),
+            saved_boards: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -328,6 +345,56 @@ impl Default for ComponentPlan {
 }
 
 impl ComponentPlan {
+    /// True when the current block's name or boards differ from the last saved
+    /// or loaded baseline. A fresh empty block with the default name is clean.
+    pub fn is_dirty(&self) -> bool {
+        self.name.trim() != self.saved_name.trim() || self.boards != self.saved_boards
+    }
+
+    /// Record the current name and boards as the clean saved baseline.
+    pub fn mark_saved(&mut self) {
+        self.saved_name = self.name.trim().to_owned();
+        self.saved_boards = self.boards.clone();
+        self.pending_action = None;
+    }
+
+    /// Start an empty block immediately when clean, or queue confirmation when
+    /// there are unsaved changes.
+    pub fn request_new_block(&mut self) {
+        if self.is_dirty() {
+            self.pending_action = Some(PendingBuilderAction::NewBlock);
+        } else {
+            self.new_block();
+        }
+    }
+
+    /// Load a saved type immediately when clean, or queue confirmation when
+    /// there are unsaved changes.
+    pub fn request_load_type(&mut self, block: CustomType) {
+        if self.is_dirty() {
+            self.pending_action = Some(PendingBuilderAction::LoadType(block));
+        } else {
+            self.load_type(&block);
+        }
+    }
+
+    /// Discard unsaved changes and run the queued destructive action.
+    pub fn confirm_pending_action(&mut self) -> bool {
+        let Some(action) = self.pending_action.take() else {
+            return false;
+        };
+        match action {
+            PendingBuilderAction::NewBlock => self.new_block(),
+            PendingBuilderAction::LoadType(block) => self.load_type(&block),
+        }
+        true
+    }
+
+    /// Dismiss the queued confirmation without modifying the current block.
+    pub fn cancel_pending_action(&mut self) {
+        self.pending_action = None;
+    }
+
     /// Capture the current boards and selection as an undo snapshot.
     pub(crate) fn snapshot(&self) -> PlanSnapshot {
         PlanSnapshot {
@@ -407,7 +474,7 @@ impl ComponentPlan {
 
     /// Reset to an empty block and clear edit history.
     pub fn new_block(&mut self) {
-        self.name = "New block".into();
+        self.name = DEFAULT_BLOCK_NAME.into();
         self.boards.clear();
         self.selected = None;
         self.mesh_dirty = true;
@@ -415,6 +482,7 @@ impl ComponentPlan {
         self.drag.kind = DragKind::Idle;
         self.clear_history();
         self.cancel_rename();
+        self.mark_saved();
     }
 
     /// Begin inline renaming for a saved custom type.
@@ -468,6 +536,7 @@ impl ComponentPlan {
         self.drag.kind = DragKind::Idle;
         self.clear_history();
         self.cancel_rename();
+        self.mark_saved();
     }
 }
 
@@ -512,18 +581,18 @@ impl CustomLibrary {
         library
     }
 
-    /// Save the plan being edited into the library and write `customs.json`.
-    /// A type with the same name is replaced. The result is shown in
-    /// `plan.status`.
-    pub fn save_plan(&mut self, plan: &mut ComponentPlan) {
+    /// Save the plan being edited into the library and write `path`.
+    /// A type with the same name is replaced. Returns `true` on success and
+    /// writes the result into `plan.status`.
+    pub fn save_plan_at_path(&mut self, plan: &mut ComponentPlan, path: &Path) -> bool {
         let name = plan.name.trim();
         if name.is_empty() {
             plan.status = "Name the block before saving.".into();
-            return;
+            return false;
         }
         if plan.boards.is_empty() {
             plan.status = "Add a board before saving.".into();
-            return;
+            return false;
         }
         let mut block = CustomType {
             name: name.to_owned(),
@@ -533,17 +602,53 @@ impl CustomLibrary {
             depth_mm: 1.0,
         };
         block.sanitize();
-        plan.name = block.name.clone();
-        if let Some(existing) = self.types.iter_mut().find(|saved| saved.name == block.name) {
-            *existing = block;
-            plan.status = format!("Updated {}.", plan.name);
+        let saved_name = block.name.clone();
+        let saved_boards = block.boards.clone();
+        let previous = if let Some(existing) = self
+            .types
+            .iter_mut()
+            .find(|saved| saved.name == block.name)
+        {
+            Some(std::mem::replace(existing, block))
         } else {
-            plan.status = format!("Saved {}.", block.name);
             self.types.push(block);
-        }
-        if let Err(error) = self.write() {
+            None
+        };
+        if let Err(error) = self.write_to_path(path) {
+            if let Some(previous) = previous {
+                if let Some(existing) = self
+                    .types
+                    .iter_mut()
+                    .find(|saved| saved.name == saved_name)
+                {
+                    *existing = previous;
+                }
+            } else {
+                self.types.pop();
+            }
             plan.status = format!("Could not save ({error}).");
+            return false;
         }
+        let updated = previous.is_some();
+        plan.name = saved_name;
+        if plan.boards != saved_boards {
+            plan.boards = saved_boards;
+            plan.mesh_dirty = true;
+        }
+        plan.mark_saved();
+        plan.status = if updated {
+            format!("Updated {}.", plan.name)
+        } else {
+            format!("Saved {}.", plan.name)
+        };
+        true
+    }
+
+    /// Save the plan being edited into the library and write `customs.json`.
+    /// A type with the same name is replaced. The result is shown in
+    /// `plan.status`.
+    pub fn save_plan(&mut self, plan: &mut ComponentPlan) {
+        self.save_plan_at_path(plan, &customs_path());
     }
 
     /// Remove the saved type named `name` and write the updated library to `path`.
@@ -562,12 +667,24 @@ impl CustomLibrary {
         Ok(true)
     }
 
-    /// Delete a saved type from `customs.json` and update `plan.status`.
-    pub fn delete_type(&mut self, name: &str, plan: &mut ComponentPlan) {
-        match self.delete_type_at_path(name, &customs_path()) {
+    /// Delete a saved type at `path`, clearing matching rename/pending-load
+    /// state on `plan` and updating `plan.status`.
+    pub fn delete_type_for_plan_at_path(
+        &mut self,
+        name: &str,
+        plan: &mut ComponentPlan,
+        path: &Path,
+    ) {
+        match self.delete_type_at_path(name, path) {
             Ok(true) => {
                 if plan.rename_target.as_deref() == Some(name) {
                     plan.cancel_rename();
+                }
+                if matches!(
+                    &plan.pending_action,
+                    Some(PendingBuilderAction::LoadType(block)) if block.name == name
+                ) {
+                    plan.cancel_pending_action();
                 }
                 plan.status = format!("Deleted {name}.");
             }
@@ -578,6 +695,11 @@ impl CustomLibrary {
                 plan.status = error;
             }
         }
+    }
+
+    /// Delete a saved type from `customs.json` and update `plan.status`.
+    pub fn delete_type(&mut self, name: &str, plan: &mut ComponentPlan) {
+        self.delete_type_for_plan_at_path(name, plan, &customs_path());
     }
 
     /// Rename a saved type and write the updated library to `path`.
@@ -616,14 +738,28 @@ impl CustomLibrary {
         Ok(())
     }
 
-    /// Rename a saved type in `customs.json`, updating `plan.name` when editing
-    /// it and reporting the result in `plan.status`.
-    pub fn rename_type(&mut self, old_name: &str, new_name: &str, plan: &mut ComponentPlan) {
+    /// Rename a saved type at `path`, keeping `plan`'s name, saved baseline,
+    /// and status in sync when editing the renamed type.
+    pub fn rename_type_for_plan_at_path(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        plan: &mut ComponentPlan,
+        path: &Path,
+    ) {
         let trimmed = new_name.trim();
-        match self.rename_type_at_path(old_name, trimmed, &customs_path()) {
+        match self.rename_type_at_path(old_name, trimmed, path) {
             Ok(()) => {
-                if plan.name == old_name {
+                if plan.name.trim() == old_name {
                     plan.name = trimmed.to_owned();
+                }
+                if plan.saved_name.trim() == old_name {
+                    plan.saved_name = trimmed.to_owned();
+                }
+                if let Some(PendingBuilderAction::LoadType(block)) = &mut plan.pending_action {
+                    if block.name == old_name {
+                        block.name = trimmed.to_owned();
+                    }
                 }
                 if plan.rename_target.as_deref() == Some(old_name) {
                     plan.cancel_rename();
@@ -640,9 +776,10 @@ impl CustomLibrary {
         }
     }
 
-    /// Write the whole library to `customs.json`.
-    fn write(&self) -> std::io::Result<()> {
-        self.write_to_path(&customs_path())
+    /// Rename a saved type in `customs.json`, updating `plan.name` when editing
+    /// it and reporting the result in `plan.status`.
+    pub fn rename_type(&mut self, old_name: &str, new_name: &str, plan: &mut ComponentPlan) {
+        self.rename_type_for_plan_at_path(old_name, new_name, plan, &customs_path());
     }
 
     /// Write the whole library to `path` atomically.
@@ -1236,5 +1373,240 @@ mod tests {
         assert!(plan.boards[1].y_mm >= plan.boards[1].world_half_mm().y - 1e-3);
         assert_eq!(plan.selected, Some(1));
         assert!(plan.mesh_dirty);
+    }
+
+    #[test]
+    fn component_plan_dirty_lifecycle_across_edits_undo_redo_and_save() {
+        let dir = TestTempDir::new("plan_dirty_lifecycle");
+        let path = dir.path().join("customs.json");
+        let mut library = CustomLibrary::default();
+        let mut plan = ComponentPlan::default();
+
+        // Default empty block starts clean; whitespace around name does not mark dirty.
+        assert!(!plan.is_dirty());
+        plan.name = "  New block  ".into();
+        assert!(!plan.is_dirty());
+
+        // Adding a board makes the plan dirty; undoing back to empty makes it clean.
+        plan.record_undo();
+        let mut board = CustomRole::Wall.default_board();
+        board.width_mm = 0.0; // unsanitized dimension to verify sanitization on save
+        board.y_mm = -20.0;
+        plan.boards.push(board);
+        assert!(plan.is_dirty());
+
+        assert!(plan.undo());
+        assert!(!plan.is_dirty());
+        assert!(plan.redo());
+        assert!(plan.is_dirty());
+
+        // Saving with trailing whitespace and unsanitized board writes sanitized data
+        // and leaves the plan clean.
+        plan.name = "  Wall Unit  ".into();
+        plan.mesh_dirty = false;
+        assert!(library.save_plan_at_path(&mut plan, &path));
+        assert_eq!(plan.name, "Wall Unit");
+        assert!(plan.boards[0].width_mm >= 1.0);
+        assert!(plan.mesh_dirty);
+        assert!(!plan.is_dirty());
+        assert_eq!(plan.status, "Saved Wall Unit.");
+        assert_eq!(library.types.len(), 1);
+        assert_eq!(library.types[0].name, "Wall Unit");
+        assert_eq!(library.types[0].boards, plan.boards);
+        assert_no_tmp_files(dir.path());
+
+        // Further edit marks dirty; undoing back to the saved boards returns to clean.
+        plan.record_undo();
+        plan.boards[0].x_mm += 50.0;
+        assert!(plan.is_dirty());
+        assert!(plan.undo());
+        assert!(!plan.is_dirty());
+    }
+
+    #[test]
+    fn custom_library_save_plan_at_path_failure_rolls_back_and_preserves_dirty() {
+        let dir = TestTempDir::new("plan_save_fail");
+        let occupied_dir = dir.path().join("customs_dir");
+        std::fs::create_dir(&occupied_dir).expect("create occupied dir");
+
+        let mut library = CustomLibrary::default();
+        let mut plan = ComponentPlan {
+            name: "   ".into(),
+            ..Default::default()
+        };
+
+        // Rejecting empty name or empty boards leaves dirty state intact.
+        assert!(plan.is_dirty());
+        assert!(!library.save_plan_at_path(&mut plan, &occupied_dir));
+        assert!(plan.is_dirty());
+        assert!(library.types.is_empty());
+
+        plan.name = "Shelf".into();
+        assert!(!library.save_plan_at_path(&mut plan, &occupied_dir));
+        assert!(plan.is_dirty());
+        assert!(library.types.is_empty());
+
+        // Write failure on new type rolls back `library.types` and keeps `plan` dirty.
+        plan.boards.push(CustomRole::Wall.default_board());
+        assert!(plan.is_dirty());
+        assert!(!library.save_plan_at_path(&mut plan, &occupied_dir));
+        assert!(plan.is_dirty());
+        assert!(library.types.is_empty());
+        assert!(plan.status.starts_with("Could not save"));
+        assert_no_tmp_files(dir.path());
+
+        // Write failure when updating an existing type restores the previous entry and keeps dirty.
+        let existing = sample_custom_type("Shelf");
+        library.types.push(existing.clone());
+        plan.boards.push(CustomRole::Plank.default_board());
+        assert!(!library.save_plan_at_path(&mut plan, &occupied_dir));
+        assert!(plan.is_dirty());
+        assert_eq!(library.types.len(), 1);
+        assert_eq!(library.types[0], existing);
+        assert!(plan.status.starts_with("Could not save"));
+        assert_no_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn component_plan_destructive_actions_confirm_when_dirty_and_run_when_clean() {
+        let mut plan = ComponentPlan::default();
+        let shelf = sample_custom_type("Shelf");
+        let bench = sample_custom_type("Bench");
+
+        // Clean state runs LoadType and NewBlock immediately with no pending confirmation.
+        plan.request_load_type(shelf.clone());
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.name, "Shelf");
+        assert_eq!(plan.boards, shelf.boards);
+        assert!(!plan.is_dirty());
+
+        plan.request_new_block();
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.name, DEFAULT_BLOCK_NAME);
+        assert!(plan.boards.is_empty());
+        assert!(!plan.is_dirty());
+        assert!(!plan.confirm_pending_action());
+
+        // Dirty state queues NewBlock without discarding edits until confirmed.
+        plan.name = "Custom Draft".into();
+        plan.boards.push(CustomRole::Wall.default_board());
+        assert!(plan.is_dirty());
+
+        plan.request_new_block();
+        assert_eq!(plan.pending_action, Some(PendingBuilderAction::NewBlock));
+        assert_eq!(plan.name, "Custom Draft");
+        assert_eq!(plan.boards.len(), 1);
+
+        // Cancelling dismisses the prompt and keeps unsaved edits.
+        plan.cancel_pending_action();
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.boards.len(), 1);
+        assert!(plan.is_dirty());
+
+        // Confirming NewBlock discards edits and returns to a clean empty block.
+        plan.request_new_block();
+        assert!(plan.confirm_pending_action());
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.name, DEFAULT_BLOCK_NAME);
+        assert!(plan.boards.is_empty());
+        assert!(!plan.is_dirty());
+
+        // Dirty state queues LoadType and loads it only upon confirmation.
+        plan.boards.push(CustomRole::Plank.default_board());
+        assert!(plan.is_dirty());
+        plan.request_load_type(bench.clone());
+        assert_eq!(
+            plan.pending_action,
+            Some(PendingBuilderAction::LoadType(bench.clone()))
+        );
+        assert_eq!(plan.name, DEFAULT_BLOCK_NAME);
+
+        assert!(plan.confirm_pending_action());
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.name, "Bench");
+        assert_eq!(plan.boards, bench.boards);
+        assert!(!plan.is_dirty());
+    }
+
+    #[test]
+    fn custom_library_rename_type_for_plan_at_path_preserves_clean_and_dirty_state() {
+        let dir = TestTempDir::new("rename_for_plan");
+        let path = dir.path().join("customs.json");
+        let shelf = sample_custom_type("Shelf");
+        let bench = sample_custom_type("Bench");
+        let mut library = CustomLibrary {
+            types: vec![shelf.clone(), bench.clone()],
+        };
+        library.write_to_path(&path).expect("write initial library");
+
+        // Renaming a clean currently-loaded type (even with whitespace around plan.name) stays clean.
+        let mut plan = ComponentPlan::default();
+        plan.load_type(&shelf);
+        plan.name = "  Shelf  ".into();
+        assert!(!plan.is_dirty());
+
+        library.rename_type_for_plan_at_path("Shelf", "Wall Shelf", &mut plan, &path);
+        assert_eq!(plan.name, "Wall Shelf");
+        assert!(!plan.is_dirty());
+
+        // Renaming a modified currently-loaded type keeps it dirty.
+        plan.boards[0].x_mm += 30.0;
+        assert!(plan.is_dirty());
+        plan.request_load_type(bench.clone());
+        assert_eq!(
+            plan.pending_action,
+            Some(PendingBuilderAction::LoadType(bench))
+        );
+
+        library.rename_type_for_plan_at_path("Wall Shelf", "Tall Shelf", &mut plan, &path);
+        assert_eq!(plan.name, "Tall Shelf");
+        assert!(plan.is_dirty());
+
+        // Renaming the type referenced by a queued LoadType updates the queued action name.
+        library.rename_type_for_plan_at_path("Bench", "Work Bench", &mut plan, &path);
+        assert!(matches!(
+            &plan.pending_action,
+            Some(PendingBuilderAction::LoadType(block)) if block.name == "Work Bench"
+        ));
+    }
+
+    #[test]
+    fn custom_library_delete_type_for_plan_at_path_clears_stale_pending_load_and_rename() {
+        let dir = TestTempDir::new("delete_for_plan");
+        let path = dir.path().join("customs.json");
+        let shelf = sample_custom_type("Shelf");
+        let bench = sample_custom_type("Bench");
+        let mut library = CustomLibrary {
+            types: vec![shelf.clone(), bench.clone()],
+        };
+        library.write_to_path(&path).expect("write initial library");
+
+        let mut plan = ComponentPlan::default();
+        plan.boards.push(CustomRole::Plank.default_board());
+        assert!(plan.is_dirty());
+
+        // Deleting an unrelated type keeps a queued LoadType for Shelf intact.
+        plan.request_load_type(shelf.clone());
+        plan.begin_rename("Shelf");
+        library.delete_type_for_plan_at_path("Bench", &mut plan, &path);
+        assert_eq!(
+            plan.pending_action,
+            Some(PendingBuilderAction::LoadType(shelf))
+        );
+        assert_eq!(plan.rename_target.as_deref(), Some("Shelf"));
+        assert_eq!(plan.status, "Deleted Bench.");
+
+        // Deleting Shelf clears both the stale queued LoadType and inline rename state.
+        library.delete_type_for_plan_at_path("Shelf", &mut plan, &path);
+        assert_eq!(plan.pending_action, None);
+        assert_eq!(plan.rename_target, None);
+        assert_eq!(plan.status, "Deleted Shelf.");
+
+        // Deleting a type does not clear a queued NewBlock action.
+        let extra = sample_custom_type("Extra");
+        library.types.push(extra);
+        plan.request_new_block();
+        library.delete_type_for_plan_at_path("Extra", &mut plan, &path);
+        assert_eq!(plan.pending_action, Some(PendingBuilderAction::NewBlock));
     }
 }

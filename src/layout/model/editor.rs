@@ -5,6 +5,15 @@ use bevy::prelude::*;
 
 use super::units::mm_to_m;
 
+/// A destructive room action waiting for user confirmation because the document
+/// has unsaved changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingRoomAction {
+    Load,
+    Clear,
+    ExampleKitchen,
+}
+
 /// Settings that apply to the whole editor, not to the room.
 #[derive(Resource, Debug)]
 pub struct Editor {
@@ -12,6 +21,7 @@ pub struct Editor {
     pub snap_mm: f32,
     pub path: String,
     pub status: String,
+    pub pending_action: Option<PendingRoomAction>,
 }
 
 impl Default for Editor {
@@ -22,6 +32,7 @@ impl Default for Editor {
             // A short name. Saving resolves it inside the project folder.
             path: super::file::DEFAULT_LAYOUT_FILE.into(),
             status: String::new(),
+            pending_action: None,
         }
     }
 }
@@ -34,6 +45,29 @@ impl Editor {
         } else {
             0.0
         }
+    }
+
+    /// Ask to run a destructive room action. Returns `true` when it can run
+    /// immediately (no unsaved changes), or `false` after queueing it for
+    /// confirmation.
+    pub fn request_action(&mut self, action: PendingRoomAction, dirty: bool) -> bool {
+        if dirty {
+            self.pending_action = Some(action);
+            false
+        } else {
+            self.pending_action = None;
+            true
+        }
+    }
+
+    /// Take the queued action after the user confirms discarding unsaved edits.
+    pub fn take_pending_action(&mut self) -> Option<PendingRoomAction> {
+        self.pending_action.take()
+    }
+
+    /// Dismiss any queued confirmation without running the action.
+    pub fn cancel_pending_action(&mut self) {
+        self.pending_action = None;
     }
 }
 

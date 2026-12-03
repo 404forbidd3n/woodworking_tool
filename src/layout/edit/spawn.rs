@@ -46,10 +46,13 @@ pub(super) fn place_at_center(room: &Room, y_mm: f32, turns: u8) -> Transform {
 }
 
 /// Pipes belong to the room, so clearing the furniture leaves them in place.
-pub(super) fn despawn_all(commands: &mut Commands, rows: &[(Entity, String, bool)]) {
-    for (entity, _, is_pipe) in rows {
-        if !is_pipe {
-            commands.entity(*entity).despawn();
+pub(super) fn despawn_all(
+    commands: &mut Commands,
+    pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
+) {
+    for (entity, furniture, _) in pieces.iter() {
+        if !furniture.kind.is_pipe() {
+            commands.entity(entity).despawn();
         }
     }
 }

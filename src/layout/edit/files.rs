@@ -14,7 +14,7 @@ use crate::layout::model::{
     read_project, resolve_layout_path, write_project, Editor, Furniture, ProjectFile, ReadError,
     Room, Selection, DEFAULT_LAYOUT_FILE,
 };
-use crate::layout::project::{self, DialogRequest, NativeDialog};
+use crate::layout::project::{self, DialogRequest, LayoutSnapshot, NativeDialog};
 use crate::layout::view::{self, OrbitCamera};
 
 use super::toolbar::layout_label;
@@ -30,51 +30,66 @@ pub(super) fn save_layout(
     room: &Room,
     pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
     cut_job: &CutJob,
+    history: &mut History,
 ) {
-    if editor.path.trim().is_empty() {
-        editor.path = DEFAULT_LAYOUT_FILE.into();
-    }
-    let path = resolve_layout_path(&editor.path);
-    editor.status = match write_current(
-        &path,
-        editor.snap_enabled,
-        editor.snap_mm,
-        room,
-        pieces,
-        cut_job,
-    ) {
-        Ok(()) => "Saved".into(),
+    let target = if editor.path.trim().is_empty() {
+        DEFAULT_LAYOUT_FILE.to_owned()
+    } else {
+        editor.path.clone()
+    };
+    save_layout_at(&target, editor, room, pieces, cut_job, history);
+}
+
+/// Write the current room to `target_path`, updating `editor.path`, history,
+/// and status only when writing succeeds.
+fn save_layout_at(
+    target_path: &str,
+    editor: &mut Editor,
+    room: &Room,
+    pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
+    cut_job: &CutJob,
+    history: &mut History,
+) {
+    let path = resolve_layout_path(target_path);
+    let files: Vec<_> = pieces
+        .iter()
+        .map(|(_, furniture, transform)| view::piece_file(furniture, transform))
+        .collect();
+    let snapshot = project::from_files(room, editor, files);
+    editor.status = match write_current(&path, &snapshot, cut_job) {
+        Ok(()) => {
+            editor.path = target_path.to_owned();
+            history.mark_saved(snapshot);
+            editor.cancel_pending_action();
+            "Saved".into()
+        }
         Err(message) => message,
     };
     info!("{}", editor.status);
 }
 
-/// Build a [`ProjectFile`] from the live room and write it to `path`.
+/// Build a [`ProjectFile`] from a live snapshot and write it to `path`.
 fn write_current(
     path: &std::path::Path,
-    snap_enabled: bool,
-    snap_mm: f32,
-    room: &Room,
-    pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
+    snapshot: &LayoutSnapshot,
     cut_job: &CutJob,
 ) -> Result<(), String> {
     let file = ProjectFile {
         version: 3,
-        snap_enabled,
-        snap_mm,
-        room: view::saved_room(room),
-        pieces: pieces
-            .iter()
-            .map(|(_, furniture, transform)| view::piece_file(furniture, &transform))
-            .collect(),
+        snap_enabled: snapshot.snap_enabled,
+        snap_mm: snapshot.snap_mm,
+        room: snapshot.room.clone(),
+        pieces: snapshot.pieces.clone(),
         cut_list: cut_job.to_file(),
     };
     write_project(path, &file)
 }
 
-/// Replace the room with the file at the current path, and frame the camera
-/// on it. A missing or broken file leaves the room alone and says why.
+/// Replace the room with the file at `path`, and frame the camera on it.
+/// Returns `true` when loaded; a missing or broken file leaves the room alone
+/// and says why.
 fn load_layout(
+    path: &std::path::Path,
     commands: &mut Commands,
     pieces: &Query<(Entity, &mut Furniture, &mut Transform)>,
     room: &mut Room,
@@ -82,13 +97,11 @@ fn load_layout(
     selection: &mut Selection,
     camera: &mut Query<&mut OrbitCamera>,
     cut_job: &mut CutJob,
-) {
-    if editor.path.trim().is_empty() {
-        editor.path = DEFAULT_LAYOUT_FILE.into();
-    }
-    let path = resolve_layout_path(&editor.path);
+) -> bool {
+    let path_str = path.display().to_string();
+    let resolved = resolve_layout_path(&path_str);
     let existing: Vec<Entity> = pieces.iter().map(|(entity, _, _)| entity).collect();
-    match read_project(&path.to_string_lossy()) {
+    match read_project(&resolved.to_string_lossy()) {
         Ok(file) => {
             let file = file.sanitized();
             *cut_job = CutJob::from_file(&file.cut_list);
@@ -103,13 +116,18 @@ fn load_layout(
             if let Ok(mut orbit) = camera.single_mut() {
                 orbit.frame_room(room);
             }
+            editor.path = path_str;
+            editor.cancel_pending_action();
             editor.status = "Loaded".into();
+            true
         }
         Err(ReadError::Missing) => {
-            editor.status = format!("No file named {}", layout_label(&editor.path));
+            editor.status = format!("No file named {}", layout_label(&path_str));
+            false
         }
         Err(ReadError::Invalid(message)) => {
             editor.status = message;
+            false
         }
     }
 }
@@ -154,11 +172,14 @@ pub fn finish_native_dialog(
         editor.status = "Cancelled".into();
         return;
     };
-    editor.path = path.display().to_string();
     match request {
-        DialogRequest::Save => save_layout(&mut editor, &room, &pieces, &cut_job),
+        DialogRequest::Save => {
+            let target = path.display().to_string();
+            save_layout_at(&target, &mut editor, &room, &pieces, &cut_job, &mut history);
+        }
         DialogRequest::Open => {
-            load_layout(
+            if load_layout(
+                &path,
                 &mut commands,
                 &pieces,
                 &mut room,
@@ -166,8 +187,9 @@ pub fn finish_native_dialog(
                 &mut selection,
                 &mut camera,
                 &mut cut_job,
-            );
-            *history = History::default();
+            ) {
+                history.reset();
+            }
         }
     }
 }
