@@ -396,9 +396,10 @@ writes there when no name has been entered. If that file is missing, the
 example kitchen is shown instead.
 
 Slabs are measured by their thickness, so a worktop, tabletop, or induction
-hob can be as thin as 4 mm. Utility pipes keep their own diameter (8–200 mm)
-and length (50–10000 mm) bounds on load. Other pieces keep a 50 mm minimum
-height. Loading a file applies the same bounds.
+hob can be as thin as 4 mm. Utility pipes keep their own bounds on load (down
+to 8 mm diameter and up to 10000 mm along the pipe's length axis; Properties
+edits pipe length in 100–10000 mm and diameter in 8–200 mm). Other pieces keep
+a 50 mm minimum height. Loading a file applies the same bounds.
 
 Relative paths resolve inside the project directory. Native dialogs may select
 files elsewhere. Load and Save As open those dialogs without stopping the
@@ -476,9 +477,11 @@ followed by crosscuts. It:
 
 One board is drawn at a time and fills the canvas beside the parts list.
 **Previous** and **Next** step through extra sheets. Each estimate snapshots
-its part labels and sizes so subsequent edits to the parts list keep the
-displayed diagram intact until re-estimated. The drawn sheet stays a
-light board with a dark outline so the cuts stay readable on the dark planner.
+its sheet dimensions, part labels, placed rectangles, and oversized-part
+entries so subsequent edits to the supplied board or parts list keep the
+displayed diagram and warnings intact (marked out of date) until re-estimated.
+The drawn sheet stays a light board with a dark outline so the cuts stay
+readable on the dark planner.
 Board dimensions are labelled in millimetres, and parts use distinct colours
 with names and dimensions. The parts list has a maximum width, so it cannot
 grow across the window and shrink that diagram.
@@ -500,16 +503,18 @@ toolbar. It builds a furniture type from loose boards in 3D.
   or Space+left-drag to pan; scroll to zoom. With nothing selected, or while
   Ctrl is held, the arrow keys pan the camera too.
 - Each part is listed under **In this block** with its own **Delete**. A
-  selected board can also be duplicated with **Duplicate** or **D**, and
+  selected board can also be duplicated with **Duplicate board** or **D**, and
   removed with Delete or Backspace (including when the pointer is over the
   sidebar, as long as a text field does not have the keyboard).
-- Component edits keep a bounded undo/redo stack (**Undo** / **Redo**,
-  `Cmd/Ctrl+Z`, `Shift+Cmd/Ctrl+Z` or `Cmd/Ctrl+Y`), and board and hole
-  dimensions are clamped to valid bounds.
+- Component edits keep a bounded undo/redo stack of up to 20 steps (**Undo** /
+  **Redo**, `Cmd/Ctrl+Z`, `Shift+Cmd/Ctrl+Z`, or `Cmd/Ctrl+Y`, coalescing
+  continuous drags and field edits). Board dimensions are clamped to
+  1–4000 mm, positions to −10000–10000 mm (resting above the floor), hole
+  sizes to 0–4000 mm, and hole offsets to −4000–4000 mm.
 - Unsaved block changes display a `*` indicator and prompt for confirmation
   before **New block** or loading another saved type.
 - Saved types in the library can be loaded for editing, renamed inline, or
-  deleted from `customs.json`.
+  deleted from `customs.json` (with in-memory rollback if writing fails).
 - A part can be a box, an isosceles triangle, or a right triangle. **Triangle
   wall** and **Right triangle** add a gable on the back of the block. The
   triangle is a prism: its width is the base and its height is the peak. A
@@ -531,8 +536,9 @@ toolbar. It builds a furniture type from loose boards in 3D.
   the depth edge, which is how a roof slopes. Roll tilts the other way. **R**
   adds 90° of yaw. Tilting lifts the board so its lowest corner stays on the
   floor.
-- **Save type** writes the block to `customs.json` beside the project the
-  program was compiled from. The file is a list of named types. Each type
+- **Save type** writes the block atomically to `customs.json` in the project
+  directory (`$WOODWORKING_DIR`, the source folder when run from source, or
+  `~/Woodworking` when installed). The file is a list of named types. Each type
   stores its boards (role, shape, leg, hole, size, position, yaw, pitch, and
   roll) and the outer width, height, and depth they were designed at. Saving
   a name that already exists updates that type. The file is gitignored with
@@ -617,9 +623,22 @@ A release is acceptable when:
   drawer;
 - room openings produce visible wall holes;
 - each of the four walls can be shown or hidden on its own;
-- a new pipe is 20 mm in diameter and its diameter can be edited;
+- a new pipe is 20 mm in diameter, its diameter (8–200 mm) and length
+  (100–10000 mm) can be edited, and saved thin or long pipes reload without
+  being clamped to cabinet minimums;
 - wall, door, and window measurements are hidden by default and remain
   readable while orbiting when shown;
 - pipes drag like furniture while room editing is on;
 - the room edit lock prevents accidental opening, pipe, and wall changes;
+- unsaved edits show a `*` indicator and prompt for confirmation before
+  destructive resets (**Load**, **Clear**, **Example kitchen**, **New block**,
+  or switching saved custom types);
+- project files and `customs.json` are saved atomically via temp-file and
+  rename;
+- importing room cabinets into the cut planner uses the supplied board
+  thickness, and stale cut diagrams keep snapshotted sheet sizes and part
+  labels intact until re-estimated;
+- saved custom types can be renamed or deleted, and component-planner boards
+  can be duplicated and undone/redone while disallowing negative board or hole
+  sizes;
 - sheet estimates respect quantity, rotation, trim, and kerf.
